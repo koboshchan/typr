@@ -1,84 +1,158 @@
 # typr
 
-Predict **synthetic** keystroke events from final text. Qwen3-0.6B full fine-tuning, completion-only loss, writer-disjoint KLiCKe splits. This does not recover a person's actual writing history. Many event sequences produce the same essay. No editor automation or document-history integration is provided.
+Predict a **synthetic keystroke event stream** from a finished essay. typr full-fine-tunes Qwen3-0.6B on KLiCKe writing-process data, then replays generated edits in memory to check what text they produce.
 
-## Local setup
+> [!IMPORTANT]
+> A finished essay does not identify its original writing history. This is a conditional generation experiment, not a way to recover someone's actual keystrokes. There is no editor automation or document-history integration.
 
-Python 3.10+ and PyTorch 2.6+ are required. For CPU tests, install a CPU PyTorch wheel first to avoid downloading CUDA packages.
+[Get started](#get-started) · [Data and encoding](#data-and-encoding) · [Train](#train) · [Evaluate](#evaluate) · [Colab pilot](#colab-pilot)
+
+## Get started
+
+Use Python 3.10+ and PyTorch 2.6+. Run the CPU tests before allocating a GPU. They build a tiny random Qwen3 model and local Parquet fixture without downloading pretrained weights.
 
 ```sh
+git clone https://github.com/koboshchan/typr.git
+cd typr
 python -m venv .venv
 . .venv/bin/activate
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -e '.[test]'
-pytest -q
+OMP_NUM_THREADS=2 pytest -q
+typr --help
 ```
 
-The tests create their own tiny random Qwen3 model and Parquet fixture. They run entirely on CPU without downloading model weights. They check loss masks, padding, escapes, Unicode, cursor errors, leakage, checkpoint optimizer/RNG state, resume and sampled decode.
+The repository is private, so cloning requires access. For GPU training, install the appropriate CUDA-enabled PyTorch build in your training environment instead of the CPU wheel.
 
-## Dataset
+The 21 CPU tests cover loss masking, padding, overlength rejection, Unicode and escapes, paste/EOS collisions, invalid cursor operations, writer leakage, checkpoint optimizer/RNG state, resume, and sampled generation. CI runs the same test suite.
 
-Use a directory of Parquet files with essay_id, writer_id, split, final_text and events. split must be train, val or test; validation/valid aliases are accepted. Duplicate essay IDs and writer overlap across splits are rejected. Keep the full directory as input for cross-split leakage checks. The loader does not mutate input files.
+## Data and encoding
 
-The private prepared dataset is koboshchan/klicke-events. Download it with your own HF_TOKEN:
+The prepared dataset is [koboshchan/klicke-events](https://huggingface.co/datasets/koboshchan/klicke-events), derived from the [KLiCKe Corpus](https://github.com/terryyutian/KLiCKe-Corpus). Access is private. Authenticate through your Hugging Face login or an environment-provided `HF_TOKEN`, never a committed token.
 
 ```sh
 hf download koboshchan/klicke-events --repo-type dataset --local-dir data/klicke-events
 ```
 
-Native events are escaped text plus <W_500>, <MOVE_-3>, <DEL_2>, <FDEL_1>, <SEL_2> and paste markers. DEL is backspace; FDEL/SEL remove characters ahead of the cursor. W suffixes map to milliseconds/seconds. Cursor offsets use Python Unicode codepoints, matching dataset preparation. Replay is only an in-memory string operation and never executes input.
+Supply the complete Parquet directory for cross-split checks. Each row needs `essay_id`, `writer_id`, `split`, `final_text`, and a serialized `events` string. Accepted splits are `train`, `val`, and `test`; `validation` and `valid` map to `val`. Duplicate essay IDs and writer IDs appearing in different splits are rejected. Input files are never modified.
 
-Native <END> closes a paste. The training adapter structurally renames it to <PASTE_END>, then uses <END> exclusively as sequence EOS. Escaped literal text is preserved. No dataset edits are needed. The tokenizer adds every dataset special token plus <PASTE_END>, <START> and <END>, resizes model embeddings, and uses no chat template.
+The CPU audit replayed all 4,829 prepared rows successfully.
 
-Input is final_text + <START> + normalized_events + <END>. Prompt labels, including START, are -100. Only events and EOS contribute to loss. Examples longer than 8192 combined tokens are dropped, never truncated; --max-length overrides the limit. The drop counts are saved to data_stats.json.
+| Split | Prepared rows | Retained at 8,192 combined tokens | Dropped |
+| --- | ---: | ---: | ---: |
+| Train | 4,346 | 4,344 | 2 |
+| Validation | 243 | 243 | 0 |
+| Test | 240 | 240 | 0 |
 
-## Training
+Writer-disjoint means disjoint source writer IDs. It does not establish that every source recording came from a different person.
+
+Training examples concatenate the essay, `<START>`, normalized events, and `<END>`. The essay and START labels are masked with `-100`; only events and EOS contribute to loss. Overlength examples are dropped rather than truncated. Change the limit with `--max-length`; counts are saved in `data_stats.json`.
+
+The stream combines escaped text with wait, movement, deletion, and paste tokens.
+
+| Event | Meaning |
+| --- | --- |
+| `<W_500>`, `<W_1s>` | A quantized pause |
+| `<MOVE_-3>`, `<MOVE_+2>` | Relative cursor movement |
+| `<DEL_2>` | Backspace two characters |
+| `<FDEL_1>`, `<SEL_2>` | Remove characters ahead of the cursor |
+| `<PASTE>…<PASTE_END>` | A pasted span |
+| `<END>` | End of the generated sequence |
+
+Cursor positions use Python Unicode codepoints. The adapter structurally renames the dataset's native paste-closing `<END>` to `<PASTE_END>`, reserving END for EOS without editing the dataset. Escaped literal delimiter text stays ordinary text. Every dataset event token plus PASTE_END, START, and END is added to the tokenizer; model embeddings are resized. No chat template is used.
+
+## Train
 
 ```sh
-typr train --data data/klicke-events/data \
+typr train \
+  --data data/klicke-events/data \
   --special-tokens data/klicke-events/special_tokens.json \
-  --model Qwen/Qwen3-0.6B --output outputs/typr \
+  --model Qwen/Qwen3-0.6B \
+  --output outputs/typr \
   --epochs 3 --lr 1e-4 --batch-size 1 --grad-accum 8 \
   --save-steps 100 --eval-steps 100
 ```
 
-All parameters are trainable. GPU mode requires bf16 support and defaults to SDPA, gradient checkpointing, cosine decay, 3% warmup and AdamW. Use --attention flash_attention_2 only with a compatible separately installed flash-attn build. No packing or fused-kernel dependency is required. Set --model LiquidAI/LFM2.5-350M-Base for the alternative; its license applies to resulting weights. GPU memory for that alternative has not been benchmarked.
+All parameters are trainable. Defaults are bf16, SDPA, gradient checkpointing, AdamW, cosine decay, and 3% warmup. There are no adapters, quantization, packing, or required fused kernels. GPU training requires CUDA and bf16 support, with no silent fp16 fallback. `--attention flash_attention_2` requires a compatible, separately installed FlashAttention build.
 
-A CPU smoke can use --cpu --max-steps 2 --max-length 128 with the tiny model/fixture generated in tests. Do not try a full 8192-token production run on CPU.
+`--model LiquidAI/LFM2.5-350M-Base` selects the alternative model. Its memory use has not been benchmarked here. Base-model and dataset terms apply independently of this repository's code license.
 
-## Resume and preemption
+### Checkpoints and resume
 
 ```sh
-typr train ... --resume auto
-typr train ... --mirror-repo koboshchan/typr-checkpoints --hub-prefix runs/experiment-1
-typr train ... --restore-repo koboshchan/typr-checkpoints --hub-prefix runs/experiment-1
+# Resume the latest full local checkpoint with the original run arguments.
+typr train --data data/klicke-events/data \
+  --special-tokens data/klicke-events/special_tokens.json \
+  --output outputs/typr --resume auto
 ```
 
-Use the same data, tokenizer, model, scheduler configuration and arguments for resume. Local checkpoint-N directories include model, optimizer, scheduler, RNG, tokenizer and Trainer state. --resume auto picks the latest local checkpoint. An existing output directory with checkpoints requires explicit resume. The final/ directory is for inference, not exact training resume.
+Keep the same data, tokenizer, model, scheduler configuration, and training arguments. `checkpoint-N/` contains model weights, tokenizer, optimizer, scheduler, RNG, and Trainer state. `final/` is for inference, not exact training resume. An output directory already containing checkpoints requires explicit resume.
 
-Remote mirrors are synchronous private HF **model repositories**, not HF buckets. HF_TOKEN comes from the environment or standard HF login. Each complete checkpoint gets a .complete marker only after all files finish uploading; remote restore ignores partial uploads. Remote checkpoints are retained, so manage their storage intentionally. Spot termination may still lose work since the latest completed checkpoint. SIGTERM/SIGINT requests a save at the next optimizer boundary, but cannot guarantee enough termination grace. Set --save-steps to match the tolerated loss window. No background uploaders or retry controllers are spawned.
+For remote recovery, add `--mirror-repo YOUR_PRIVATE_MODEL_REPO --hub-prefix runs/UNIQUE_RUN`. To restore the latest complete remote checkpoint, use `--restore-repo YOUR_PRIVATE_MODEL_REPO` with the same prefix and run settings.
 
---max-seconds requests a graceful stop at an optimizer boundary, not a hard allocation deadline. Infrastructure must impose a separate external timeout and release the runtime. --skip-final-eval and --sample-count 0 help reserve time for teardown.
+Mirrors are private Hugging Face **model repositories**, not buckets. Uploads are synchronous. A checkpoint receives a `.complete` marker only after upload finishes; restore ignores unmarked uploads. Remote checkpoints remain stored until you manage them yourself. Preemption can still lose everything since the last completed checkpoint. There are no background uploaders or automatic retry controllers.
 
-## Evaluation and the baseline
+> [!WARNING]
+> `--max-seconds` requests a graceful stop at an optimizer boundary. It does not impose a hard runtime deadline or release a GPU. SIGTERM/SIGINT also request a boundary save, which needs enough termination grace. Budget separately for setup, checkpointing, evaluation, downloads, and runtime deletion.
+
+For bounded pilots, `--eval-limit N` restricts training-time validation to the first N retained rows. `--skip-final-eval` and `--sample-count 0` can reserve more time for export. Neither replaces an external allocation deadline.
+
+## Evaluate
 
 ```sh
-typr eval --model outputs/typr/final --data data/klicke-events/data \
-  --split val --sample-count 16 --temperature .8 --output outputs/eval.json
-typr baseline --data data/klicke-events/data --split val --output outputs/baseline.json
+typr eval --model outputs/typr/final \
+  --data data/klicke-events/data --split val \
+  --sample-count 16 --temperature .8 --output outputs/eval.json
+
+typr baseline --data data/klicke-events/data \
+  --split val --output outputs/baseline.json
+
 typr replay synthetic-completion.txt --output outputs/replay.json
 ```
 
---eval-limit N can restrict training-time validation to the first N retained rows for a bounded pilot; the standalone eval command uses the full split. A pilot loss is therefore not a full-split metric.
+Evaluation measures target-only validation loss, replay validity, EOS completion, final-text match, character Levenshtein distance, normalized distance, deleted/inserted edit rate, and pause histograms against references. Samples are marked synthetic.
 
-Evaluation reports target-only validation loss, sampled synthetic streams, replay validity, EOS completion, exact final match, character Levenshtein distance, normalized distance, deleted/inserted edit rate and pause histograms versus references. Text matching uses rstrip, because the dataset canonicalizes trailing whitespace. Incomplete but valid prefixes are separated by the completion metric. max-new-tokens may truncate a sample even when its full reference fits; use the completion flag.
+Final-text comparison strips generated trailing whitespace to match dataset canonicalization. A valid prefix is not necessarily a completed stream. Generation can hit `--max-new-tokens` before EOS, even when the reference fits in the context window. Validation loss is Trainer's aggregate of batch losses, not a corpus token-weighted NLL. Standalone evaluation uses the full retained split.
 
-The baseline simply types the supplied essay left to right with occasional fixed pauses. Its final-match score should be 100%, so that score alone is not evidence of human-like behavior. Real edit/pause distributions and held-out likelihood matter. Writer IDs in the source identify recordings as supplied; this does not establish that each recording is a unique human.
+The append-only baseline types the given essay with occasional fixed pauses. On the 243 validation rows it achieved 100% final match and valid completion, with zero editing versus a reference mean deleted/inserted ratio of 0.1701. Copying supplied text makes final match trivial; that score alone says nothing about realistic writing behavior.
 
-benchmark.json includes actual optimizer steps/sec, measured nonpadding input tokens/sec, target tokens/sec and CUDA allocated/reserved peak bytes. loss_curve.json includes step-indexed losses and elapsed time. Samples are always marked synthetic. Loss is masked correctly, but Trainer aggregates evaluation batch losses; it is not a corpus token-weighted NLL.
+When a training run reaches export, it writes the following files.
 
-## Colab
+| File | Contents |
+| --- | --- |
+| `data_stats.json` | Retained/dropped rows and target-token counts |
+| `benchmark.json` | Actual optimizer steps/sec, nonpadding input and target tokens/sec, CUDA allocated/reserved peak bytes, and available loss metrics |
+| `loss_curve.json` | Step-indexed training logs and elapsed time |
+| `samples.json` | Sampled synthetic streams, replay text, errors, completion, and comparison metrics |
+| `checkpoint-N/` | Full resumable training state |
+| `final/` | Inference model and tokenizer |
 
-Open notebooks/train_colab.ipynb. Run setup and tests on a CPU runtime first, then select an A100 standard runtime and repeat setup. Runtime files disappear when switching hardware. Credentials should be entered using Colab Secrets, not notebook source. The notebook never allocates GPUs, auto-retries, starts watchdogs or silently launches training on load.
+## Colab pilot
 
-Only run downloaded model/code from sources you trust. Remote model code is disabled. Do not load untrusted optimizer checkpoints: exact resume uses PyTorch checkpoint deserialization. Never commit access tokens, raw essays, generated checkpoints or private logs.
+The single November 21, 2026 pilot used an **A100 standard runtime**, not high-RAM. CPU preflight passed all 21 tests before that allocation. It used Qwen3-0.6B full fine-tuning, an 8,192-token limit, batch size 1, gradient accumulation 4, and checkpoint saves every 50 steps.
+
+**Outcome: incomplete.** The external supervisor timed out the remote execution and released the runtime before a results archive was available. No checkpoint was exported, and no second allocation or training retry was made.
+
+| Observation | Captured result |
+| --- | --- |
+| Last logged optimizer step | 724, at epoch 0.67 |
+| Progress-bar training elapsed | 14 min 51 sec |
+| Approximate rate from that progress line | 0.81 optimizer steps/sec, including checkpoint overhead; not exported benchmark telemetry |
+| First / last logged batch loss | 10.9870 / 1.6571 |
+| Mean of the last 20 logged batch losses | 1.902805 |
+| Supervisor lifetime | 1,088.43 sec, including allocation/setup and teardown |
+| Input/target tokens/sec | Unavailable |
+| Peak allocated/reserved VRAM | Unavailable |
+| Held-out loss, sampled decode, replay match | Unavailable |
+
+A CUDA allocator OOM warning appeared during training, but later steps continued. It does not establish the peak allocated VRAM or a terminal OOM. The recorded terminal failure was the external execution timeout.
+
+These are partial console observations, not a completed benchmark or evidence of generation quality. The archive download failed because the archive did not exist, so `benchmark.json`, `loss_curve.json`, `samples.json`, and the hardware report could not be collected. Training-loss improvement alone is not a held-out result.
+
+For manual runs, open [the Colab notebook](notebooks/train_colab.ipynb). Start on CPU, then select the intended A100 standard runtime and repeat setup because switching hardware deletes runtime files. Enter credentials through Colab Secrets. The notebook does not allocate GPUs, launch training on load, or retry automatically. After exporting results, choose **Runtime > Disconnect and delete runtime** and verify that the paid assignment is gone.
+
+## Project layout
+
+`src/typr/data.py` handles loading, tokenization, and loss masks. `events.py` parses and replays streams entirely in memory. `train.py` owns fine-tuning and checkpoint recovery; `evaluate.py` owns held-out loss and generation. `baseline.py` provides the append-only comparison, and `cli.py` exposes the commands. Tests live in `tests/test_typr.py`.
+
+Only run trusted code and model artifacts. Remote model code is disabled, but exact optimizer resume uses PyTorch checkpoint deserialization and must not load untrusted checkpoints. The event replayer edits strings; it never executes stream contents. Keep tokens, raw essays, generated weights, and private logs out of Git.
