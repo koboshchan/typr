@@ -50,7 +50,7 @@ def parser():
     e.add_argument("--cpu",action="store_true")
     e.add_argument("--constrained",action="store_true",help="Budget-safe exact replay, conservative action grammar")
     e.add_argument("--edit-bias",type=float,default=0.0,help="Additive backspace logit bias")
-    e.add_argument("--pause-temperature",type=float,default=1.0,help="Wait-only logit scaling, also changes wait frequency")
+    e.add_argument("--pause-temperature",type=float,default=1.0,help="Conditional wait-duration temperature (preserves total wait mass)")
     e.add_argument("--pause-bias",type=float,default=0.0,help="Additive wait logit bias")
     b = sub.add_parser("baseline")
     b.add_argument("--data",required=True); b.add_argument("--split",default="val",choices=["train","val","test"])

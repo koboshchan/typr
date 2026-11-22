@@ -35,7 +35,6 @@ class ExactReplayProcessor(LogitsProcessor):
         self.text, self.pending, self.seen = "", [], []
         self.choices = None
         self.next_text = None
-        self.selected_kind = None
         self.forced_tokens = 0
         self.actions = 0
         self.eos = self.special("<END>")

@@ -154,3 +154,34 @@ The [Colab notebook](notebooks/train_colab.ipynb) is a manual pilot workflow. St
 Only load trusted model artifacts and checkpoints. Exact optimizer resume uses PyTorch deserialization. The event replayer edits strings and never executes event contents. Keep raw essays, event histories, weights, private logs, and credentials out of Git.
 
 Code is [MIT licensed](LICENSE). Dataset and base-model terms apply separately.
+
+### Experimental exact-replay decoding
+
+Use the kept v1 checkpoint with `typr eval --constrained`. This decoder reserves
+a constructive repair sequence before accepting each sampled action. It ends
+with the **literal supplied target**, including trailing whitespace, or rejects
+the request before generation if its initial repair witness cannot fit.
+The evaluation path asserts strict replay validity, exact text and END.
+
+This is intentionally a conservative grammar, not a complete reachability mask.
+It supports append typing, reversible ASCII typos, single-character backspaces,
+waits and an optional whole-suffix paste. Cursor movements, forward deletion and
+selection are excluded. Unicode characters, escaped delimiters and repair/paste
+macros can force multiple tokens after their sampled first token. Shared first
+tokens choose one safe action deterministically. These restrictions change the
+model distribution; exact reconstruction is guaranteed by the decoder, not
+evidence that the model learned realistic writing histories.
+
+`--edit-bias 2` adds 2 to legal backspace logits. It does not target a particular
+edit rate. `--pause-temperature 1.3` flattens the conditional wait-duration
+distribution while preserving the wait category's total logit mass before global
+temperature/top-p filtering. `--pause-bias` independently changes wait frequency.
+These example values are not validated calibration or held-out-selected settings.
+
+Only single-sequence generation is supported. Use the normal `sample_rows`
+path, which owns context/token budgets and verifies the final postcondition.
+Changing generation stopping criteria, beams, repetition constraints or logits
+processors can invalidate the assumptions and is not supported. An interruption
+or external deadline cannot promise a completed stream. Atomic forced tokens are
+reported separately as `forced_macro_tokens`; no post-generation text rewrite
+is performed.
