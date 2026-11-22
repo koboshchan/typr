@@ -1,0 +1,325 @@
+{
+  "checkpoint_revision": "d45f3cfb1b22958e0f56200939809ebfe1792229",
+  "checkpoint": "runs/gcp-flex-nov21/final",
+  "selection": "two shortest test essays by prompt-token length; CPU smoke only, not representative",
+  "essay_ids": [
+    "29622921",
+    "41165159"
+  ],
+  "seed": 42,
+  "temperature": 0.8,
+  "max_new_tokens": 384,
+  "max_length": 2048,
+  "device": "cpu",
+  "modes": {
+    "v1": {
+      "metrics": {
+        "samples": 2,
+        "exact_final_match_pct": 0.0,
+        "valid_stream_pct": 100.0,
+        "completed_stream_pct": 50.0,
+        "comparison": "rstrip, matching dataset canonicalization",
+        "mean_char_edit_distance": 232.0,
+        "mean_normalized_char_edit_distance": 0.2091457577839828,
+        "edit_rate_definition": "deleted characters / inserted characters, macro mean",
+        "predicted_edit_rate": 0.01764705882352941,
+        "real_edit_rate": 0.2521448645440581,
+        "predicted_pause_histogram": {
+          "lower_bounds_ms": [
+            0,
+            100,
+            250,
+            500,
+            1000,
+            2000,
+            5000,
+            10000,
+            30000,
+            60000
+          ],
+          "counts": [
+            0,
+            0,
+            0,
+            82,
+            64,
+            24,
+            0,
+            3,
+            6,
+            11
+          ],
+          "fractions": [
+            0.0,
+            0.0,
+            0.0,
+            0.43157894736842106,
+            0.3368421052631579,
+            0.12631578947368421,
+            0.0,
+            0.015789473684210527,
+            0.031578947368421054,
+            0.05789473684210526
+          ]
+        },
+        "real_pause_histogram": {
+          "lower_bounds_ms": [
+            0,
+            100,
+            250,
+            500,
+            1000,
+            2000,
+            5000,
+            10000,
+            30000,
+            60000
+          ],
+          "counts": [
+            0,
+            0,
+            0,
+            230,
+            105,
+            59,
+            18,
+            22,
+            10,
+            12
+          ],
+          "fractions": [
+            0.0,
+            0.0,
+            0.0,
+            0.5043859649122807,
+            0.23026315789473684,
+            0.12938596491228072,
+            0.039473684210526314,
+            0.04824561403508772,
+            0.021929824561403508,
+            0.02631578947368421
+          ]
+        }
+      },
+      "seconds": 117.03079722390976,
+      "options": {},
+      "generated_tokens": [
+        272,
+        384
+      ],
+      "forced_macro_tokens": [
+        0,
+        0
+      ],
+      "pause_total_variation": 0.14780701754385966
+    },
+    "constrained": {
+      "metrics": {
+        "samples": 2,
+        "exact_final_match_pct": 100.0,
+        "valid_stream_pct": 100.0,
+        "completed_stream_pct": 100.0,
+        "comparison": "rstrip, matching dataset canonicalization",
+        "mean_char_edit_distance": 0.0,
+        "mean_normalized_char_edit_distance": 0.0,
+        "edit_rate_definition": "deleted characters / inserted characters, macro mean",
+        "predicted_edit_rate": 0.05813127281155403,
+        "real_edit_rate": 0.2521448645440581,
+        "predicted_pause_histogram": {
+          "lower_bounds_ms": [
+            0,
+            100,
+            250,
+            500,
+            1000,
+            2000,
+            5000,
+            10000,
+            30000,
+            60000
+          ],
+          "counts": [
+            0,
+            0,
+            0,
+            92,
+            55,
+            12,
+            5,
+            2,
+            0,
+            0
+          ],
+          "fractions": [
+            0.0,
+            0.0,
+            0.0,
+            0.5542168674698795,
+            0.3313253012048193,
+            0.07228915662650602,
+            0.030120481927710843,
+            0.012048192771084338,
+            0.0,
+            0.0
+          ]
+        },
+        "real_pause_histogram": {
+          "lower_bounds_ms": [
+            0,
+            100,
+            250,
+            500,
+            1000,
+            2000,
+            5000,
+            10000,
+            30000,
+            60000
+          ],
+          "counts": [
+            0,
+            0,
+            0,
+            230,
+            105,
+            59,
+            18,
+            22,
+            10,
+            12
+          ],
+          "fractions": [
+            0.0,
+            0.0,
+            0.0,
+            0.5043859649122807,
+            0.23026315789473684,
+            0.12938596491228072,
+            0.039473684210526314,
+            0.04824561403508772,
+            0.021929824561403508,
+            0.02631578947368421
+          ]
+        }
+      },
+      "seconds": 161.09014298894908,
+      "options": {
+        "constrained": true
+      },
+      "generated_tokens": [
+        384,
+        384
+      ],
+      "forced_macro_tokens": [
+        0,
+        0
+      ],
+      "pause_total_variation": 0.15089304586768126
+    },
+    "constrained_calibrated": {
+      "metrics": {
+        "samples": 2,
+        "exact_final_match_pct": 100.0,
+        "valid_stream_pct": 100.0,
+        "completed_stream_pct": 100.0,
+        "comparison": "rstrip, matching dataset canonicalization",
+        "mean_char_edit_distance": 0.0,
+        "mean_normalized_char_edit_distance": 0.0,
+        "edit_rate_definition": "deleted characters / inserted characters, macro mean",
+        "predicted_edit_rate": 0.05857063328327696,
+        "real_edit_rate": 0.2521448645440581,
+        "predicted_pause_histogram": {
+          "lower_bounds_ms": [
+            0,
+            100,
+            250,
+            500,
+            1000,
+            2000,
+            5000,
+            10000,
+            30000,
+            60000
+          ],
+          "counts": [
+            0,
+            0,
+            0,
+            56,
+            71,
+            61,
+            8,
+            2,
+            0,
+            0
+          ],
+          "fractions": [
+            0.0,
+            0.0,
+            0.0,
+            0.2828282828282828,
+            0.35858585858585856,
+            0.30808080808080807,
+            0.04040404040404041,
+            0.010101010101010102,
+            0.0,
+            0.0
+          ]
+        },
+        "real_pause_histogram": {
+          "lower_bounds_ms": [
+            0,
+            100,
+            250,
+            500,
+            1000,
+            2000,
+            5000,
+            10000,
+            30000,
+            60000
+          ],
+          "counts": [
+            0,
+            0,
+            0,
+            230,
+            105,
+            59,
+            18,
+            22,
+            10,
+            12
+          ],
+          "fractions": [
+            0.0,
+            0.0,
+            0.0,
+            0.5043859649122807,
+            0.23026315789473684,
+            0.12938596491228072,
+            0.039473684210526314,
+            0.04824561403508772,
+            0.021929824561403508,
+            0.02631578947368421
+          ]
+        }
+      },
+      "seconds": 159.94567850604653,
+      "options": {
+        "constrained": true,
+        "edit_bias": 2.0,
+        "pause_temperature": 1.3
+      },
+      "generated_tokens": [
+        384,
+        384
+      ],
+      "forced_macro_tokens": [
+        0,
+        0
+      ],
+      "pause_total_variation": 0.3079479000531632
+    }
+  }
+}

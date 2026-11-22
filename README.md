@@ -185,3 +185,19 @@ processors can invalidate the assumptions and is not supported. An interruption
 or external deadline cannot promise a completed stream. Atomic forced tokens are
 reported separately as `forced_macro_tokens`; no post-generation text rewrite
 is performed.
+
+The first CPU smoke used the two shortest test essays, seed 42 and a deliberately
+tight 384-token generation budget. Unconstrained v1 had 0/2 exact matches, 2/2 valid
+streams, 1/2 completed streams and normalized character error 0.2091. Constrained
+v1 had 2/2 strict exact, valid, completed streams and zero character error.
+Both constrained samples used all 384 tokens; no forced macro tokens were needed.
+Edit rate rose from 0.01765 to 0.05813, still far below the references' 0.25214.
+Pause-distribution total variation changed from 0.14781 to 0.15089.
+
+The illustrative edit bias +2 / pause temperature 1.3 combination also completed
+exactly, but edit rate barely changed (0.05857) and pause TV worsened to 0.30795.
+Do not adopt those settings as calibrated defaults. This tiny length-selected
+smoke establishes execution and exact-replay behavior, not overall realism or a
+representative quality improvement. The 384-token truncation is part of the
+comparison, not the earlier full-budget v1 benchmark. Sanitized metrics are in
+`results/v3-cpu-smoke.json`; no raw essays or event streams are committed.
