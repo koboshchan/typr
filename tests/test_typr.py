@@ -101,12 +101,14 @@ def test_baseline_and_metrics(fixture):
     assert generate_baseline("a<END>\\b")==generate_baseline("a<END>\\b")
     assert replay(generate_baseline("a<END>\\b")).text=="a<END>\\b"
 
-def test_cpu_train_resume_and_generation(fixture,tmp_path):
+@pytest.mark.parametrize('edit_weight,wait_power',[(1,0),(4,.5)])
+def test_cpu_train_resume_and_generation(fixture,tmp_path,edit_weight,wait_power):
     from typr.cli import parser
     from typr.train import train
     rows,data,special,tok,model = fixture
     output = tmp_path/"run"
     cmd = ["train","--data",str(data),"--special-tokens",str(special),"--model",str(model),
+        "--edit-weight",str(edit_weight),"--wait-power",str(wait_power),
         "--output",str(output),"--cpu","--max-steps","2","--grad-accum","1","--save-steps","1",
         "--eval-steps","1","--log-steps","1","--max-length","128","--sample-count","1","--max-new-tokens","8"]
     metrics = train(parser().parse_args(cmd))

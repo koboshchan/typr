@@ -3,6 +3,7 @@ from pathlib import Path
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments
 from .data import START, END, EventDataset, CompletionCollator, read_rows
+from .tokenizer import load_tokenizer
 from .events import score_streams, replay
 
 def sample_rows(model,tokenizer,rows,max_length=8192,max_new_tokens=4096,temperature=0.8):
@@ -36,7 +37,7 @@ def sample_rows(model,tokenizer,rows,max_length=8192,max_new_tokens=4096,tempera
         model.train(was_training)
 
 def evaluate(config):
-    tokenizer = AutoTokenizer.from_pretrained(config.model,trust_remote_code=False)
+    tokenizer = load_tokenizer(config.model)
     model = AutoModelForCausalLM.from_pretrained(config.model,trust_remote_code=False,
               torch_dtype=torch.float32 if config.cpu else torch.bfloat16,attn_implementation="sdpa")
     rows = [r for r in read_rows(config.data) if r["split"]==config.split]

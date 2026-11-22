@@ -9,6 +9,8 @@ import torch
 from transformers import (AutoModelForCausalLM, AutoTokenizer, Trainer,
                           TrainerCallback, TrainingArguments, set_seed)
 from transformers.trainer_utils import get_last_checkpoint
+from .tokenizer import load_tokenizer
+from .weighting import build_token_weights, weighted_causal_loss
 from .data import (CompletionCollator, EventDataset, END, load_special_tokens,
                    read_rows, setup_tokenizer)
 
@@ -34,14 +36,23 @@ class BudgetCallback(TrainerCallback):
 
 class EventTrainer(Trainer):
     """Count actual non-padding/target tokens, including gradient accumulation."""
-    def __init__(self, *args, budget=None, **kwargs):
+    def __init__(self, *args, budget=None, token_weights=None, **kwargs):
         self.budget = budget
+        self.token_weights = token_weights
         super().__init__(*args, **kwargs)
+        if token_weights is not None:
+            # Trainer must still divide by gradient accumulation steps.
+            self.model_accepts_loss_kwargs = False
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if model.training and self.budget is not None:
             self.budget.processed_tokens += inputs["attention_mask"].sum().item()
             self.budget.target_tokens += inputs["labels"].ne(-100).sum().item()
-        return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+        if self.token_weights is None:
+            return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+        labels = inputs["labels"]
+        outputs = model(**{k:v for k,v in inputs.items() if k != "labels"})
+        loss = weighted_causal_loss(outputs.logits, labels, self.token_weights)
+        return (loss, outputs) if return_outputs else loss
 
 class MirrorCheckpoint(TrainerCallback):
     """Synchronous complete checkpoint uploads. No background threads/watchers.
@@ -97,8 +108,7 @@ def train(config):
     elif get_last_checkpoint(str(output)):
         raise ValueError("Output contains checkpoints; use --resume auto or a new output directory")
     source = resume or config.model
-    tokenizer = AutoTokenizer.from_pretrained(source, revision=None if resume else config.revision,
-                                               trust_remote_code=False)
+    tokenizer = load_tokenizer(source, revision=None if resume else config.revision)
     setup_tokenizer(tokenizer,load_special_tokens(config.special_tokens))
     model = AutoModelForCausalLM.from_pretrained(source, revision=None if resume else config.revision,
         torch_dtype=torch.float32 if use_cpu else torch.bfloat16,
@@ -122,6 +132,13 @@ def train(config):
              for s,d in (("train",train_data),("val",val_data))}
     (output/"data_stats.json").write_text(json.dumps(stats,indent=2))
     print(json.dumps(stats),flush=True)
+    token_weights = None
+    if config.edit_weight != 1 or config.wait_power != 0:
+        token_weights, weight_report = build_token_weights(tokenizer, train_data.items,
+            config.edit_weight, config.wait_power, config.wait_floor)
+        (output/"token_weights.json").write_text(json.dumps({"source":"train only",
+            "edit_weight":config.edit_weight,"wait_power":config.wait_power,
+            "wait_floor":config.wait_floor,"tokens":weight_report},indent=2))
     budget = BudgetCallback(config.max_seconds)
     callbacks = [budget]
     if config.mirror_repo:
@@ -140,7 +157,7 @@ def train(config):
         dataloader_num_workers=0,save_on_each_node=False)
     trainer = EventTrainer(model=model,args=args,processing_class=tokenizer,
         train_dataset=train_data,eval_dataset=val_data,
-        data_collator=CompletionCollator(tokenizer.pad_token_id),callbacks=callbacks,budget=budget)
+        data_collator=CompletionCollator(tokenizer.pad_token_id),callbacks=callbacks,budget=budget,token_weights=token_weights)
     old_handlers = {}
     def stop_at_boundary(signum,frame):
         budget.stopping = True
