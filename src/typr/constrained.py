@@ -28,6 +28,7 @@ class ExactReplayProcessor(LogitsProcessor):
         if budget < 1 or pause_temperature <= 0 or not all(
                 math.isfinite(x) for x in (edit_bias, pause_temperature, pause_bias)):
             raise ValueError("Invalid constraint budget or sampling calibration")
+        self._literal_cache = {}
         self.tok, self.target = tokenizer, target
         self.prompt_length, self.budget = prompt_length, budget
         self.edit_bias, self.pause_temperature, self.pause_bias = (
@@ -53,8 +54,14 @@ class ExactReplayProcessor(LogitsProcessor):
         return ids[0]
 
     def literal(self, text):
-        return self.tok.encode(escape(text), add_special_tokens=False,
-                               split_special_tokens=True)
+        # Per-decoder cache, bounded and released with this essay. Candidate
+        # repair witnesses repeatedly encode the same suffix and ASCII typos.
+        if text not in self._literal_cache:
+            if len(self._literal_cache) >= 4096:
+                self._literal_cache.clear()
+            self._literal_cache[text] = self.tok.encode(
+                escape(text), add_special_tokens=False, split_special_tokens=True)
+        return self._literal_cache[text]
 
     def repair(self, text=None):
         text = self.text if text is None else text
@@ -128,11 +135,12 @@ class ExactReplayProcessor(LogitsProcessor):
                 eligible.setdefault(action.ids[0], action)
             if not eligible:
                 raise RuntimeError("No budget-safe action; witness invariant broken")
-            for ident, action in eligible.items():
-                value = scores[0, ident]
-                if action.kind == "edit":
-                    value = value+self.edit_bias
-                masked[0, ident] = value
+            # One indexed GPU operation instead of a launch per candidate.
+            identifiers = list(eligible)
+            masked[0, identifiers] = scores[0, identifiers]
+            if self.edit_bias:
+                edits = [i for i, action in eligible.items() if action.kind == "edit"]
+                masked[0, edits] += self.edit_bias
             wait_ids = [i for i, action in eligible.items() if action.kind == "wait"]
             if wait_ids:
                 values = masked[0, wait_ids]
