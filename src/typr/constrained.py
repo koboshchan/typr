@@ -34,6 +34,7 @@ class ExactReplayProcessor(LogitsProcessor):
         self.edit_bias, self.pause_temperature, self.pause_bias = (
             edit_bias, pause_temperature, pause_bias)
         self.text, self.pending, self.seen = "", [], []
+        self._common_text, self._common_length = None, 0
         self.choices = None
         self.next_text = None
         self.forced_tokens = 0
@@ -65,9 +66,23 @@ class ExactReplayProcessor(LogitsProcessor):
 
     def repair(self, text=None):
         text = self.text if text is None else text
-        common = 0
-        while common < min(len(text), len(self.target)) and text[common] == self.target[common]:
-            common += 1
+        if self._common_text != self.text:
+            common = 0
+            while common < min(len(self.text), len(self.target)) and self.text[common] == self.target[common]:
+                common += 1
+            self._common_text, self._common_length = self.text, common
+        common = self._common_length
+        if text == self.text:
+            pass
+        elif len(text) == len(self.text)+1 and text.startswith(self.text):
+            if common == len(self.text) and common < len(self.target) and text[-1] == self.target[common]:
+                common += 1
+        elif text == self.text[:-1]:
+            common = min(common, len(text))
+        else:
+            common = 0
+            while common < min(len(text), len(self.target)) and text[common] == self.target[common]:
+                common += 1
         return ([self.delete] * (len(text)-common)
                 + self.literal(self.target[common:]) + [self.eos])
 
@@ -154,3 +169,32 @@ class ExactReplayProcessor(LogitsProcessor):
         self.forced_tokens += 1
         masked[0, self.pending[0]] = 0
         return masked
+
+
+class BatchedExactReplayProcessor(LogitsProcessor):
+    """Independent single-sequence masks on left-padded parallel samples.
+
+    No beams, reordering or sample expansion. Finished rows are EOS-only until
+    all rows finish; padding tokens after EOS never enter the state machine.
+    """
+
+    def __init__(self, tokenizer, targets, prompt_length, budget, **kwargs):
+        self.processors = [ExactReplayProcessor(tokenizer, target, prompt_length,
+                          budget, **kwargs) for target in targets]
+        self.finished = [False]*len(targets)
+
+    def __call__(self, input_ids, scores):
+        if input_ids.shape[0] != len(self.processors):
+            raise ValueError("Batch changed, beams/expansion unsupported")
+        # Copy generation history once, rather than one GPU sync per row.
+        history = input_ids.detach().cpu()
+        output = torch.full_like(scores, -torch.inf)
+        for j, proc in enumerate(self.processors):
+            ended = (history.shape[1] > proc.prompt_length
+                     and history[j, -1].item() == proc.eos)
+            if self.finished[j] or ended:
+                self.finished[j] = True
+                output[j, proc.eos] = 0
+            else:
+                output[j:j+1] = proc(history[j:j+1], scores[j:j+1])
+        return output

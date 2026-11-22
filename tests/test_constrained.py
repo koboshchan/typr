@@ -83,3 +83,47 @@ def test_pause_temperature_preserves_mass(fixture):
     x, y = a(ids, scores.clone()), b(ids, scores.clone())
     waits = [i for i, _ in a.waits]
     assert torch.allclose(x[0, waits].logsumexp(0), y[0, waits].logsumexp(0))
+
+
+def test_batched_independent_masks_and_finished_padding(fixture):
+    from typr.constrained import BatchedExactReplayProcessor
+    *_, tok, _ = fixture
+    targets = ["cat", "", "你好😀", r"<END>\\x"]
+    prompt = [tok.convert_tokens_to_ids("<START>")]
+    budget = 120
+    proc = BatchedExactReplayProcessor(tok, targets, 1, budget)
+    ids = torch.tensor([prompt]*len(targets))
+    done = [False]*len(targets)
+    streams = [[] for _ in targets]
+    torch.manual_seed(42)
+    for _ in range(budget):
+        scores = torch.randn(len(targets), len(tok))
+        out = proc(ids, scores)
+        next_ids = torch.multinomial(out.softmax(-1), 1)
+        for j, value in enumerate(next_ids[:, 0].tolist()):
+            if not done[j]:
+                streams[j].append(value)
+                done[j] = value == proc.processors[j].eos
+        ids = torch.cat([ids, next_ids], dim=1)
+        if all(done):
+            break
+    assert all(done)
+    for target, stream in zip(targets, streams):
+        check = replay(tok.decode(stream, clean_up_tokenization_spaces=False))
+        assert check.valid and check.text == target
+    with pytest.raises(ValueError, match="Batch changed"):
+        proc(ids[:1], scores[:1])
+
+
+def test_optimized_repairs_match_literal_witness(fixture):
+    *_, tok, _ = fixture
+    target = "cat你好<END>\\x"
+    proc = ExactReplayProcessor(tok, target, 1, 200)
+    for base in ["", "cat", "catX", target, target+"oops"]:
+        proc.text = base
+        for candidate in [base, base[:-1], base+"x", base+"你", target, "unrelated"]:
+            common = 0
+            while common < min(len(candidate), len(target)) and candidate[common] == target[common]:
+                common += 1
+            expected = [proc.delete]*(len(candidate)-common)+proc.literal(target[common:])+[proc.eos]
+            assert proc.repair(candidate) == expected
