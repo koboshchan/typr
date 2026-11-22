@@ -19,8 +19,12 @@ def edit_stats(stream):
             text = text[:cursor]+s+text[cursor:]; cursor += len(s)
         elif k.startswith("MOVE_"):
             cursor += int(k[5:])
+            if not 0 <= cursor <= len(text):
+                break
         elif k.startswith(("DEL_","FDEL_","SEL_")):
             n = int(k.split("_")[1]); a = cursor-n if k.startswith("DEL_") else cursor
+            if a < 0 or a+n > len(text):
+                break
             removed = text[a:a+n]
             sizes.append(n); total += 1
             j = i+1

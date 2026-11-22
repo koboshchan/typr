@@ -15,6 +15,11 @@ def test_metrics_exact_noops_and_size_distance():
     assert tv([1,2],[1,2])==0
     assert tv([1],[2])==1
 
+def test_invalid_predictions_do_not_expand_text():
+    assert edit_stats("a<DEL_999><DEL_999>")[2] == 0
+    assert edit_stats("a<MOVE_+999><DEL_1>")[2] == 0
+
+
 def test_metric_references_are_required():
     with pytest.raises(ValueError):
         evaluate([],[])
