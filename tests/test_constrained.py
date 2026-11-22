@@ -127,3 +127,46 @@ def test_optimized_repairs_match_literal_witness(fixture):
                 common += 1
             expected = [proc.delete]*(len(candidate)-common)+proc.literal(target[common:])+[proc.eos]
             assert proc.repair(candidate) == expected
+
+
+@pytest.mark.parametrize("seed", [0, 42])
+def test_batch_matches_independent_singleton_masks_and_replays(fixture, seed):
+    from typr.constrained import BatchedExactReplayProcessor
+    *_, tok, _ = fixture
+    targets = ["", "cat", "你好😀", "a\n b  ", r"<END>\\x"]
+    width, budget = 4, 110
+    start = tok.convert_tokens_to_ids("<START>")
+    prompt = [tok.pad_token_id]*(width-1)+[start]
+    batched = BatchedExactReplayProcessor(tok, targets, width, budget)
+    singles = [ExactReplayProcessor(tok, target, width, budget) for target in targets]
+    histories = [list(prompt) for _ in targets]
+    outputs = [[] for _ in targets]
+    ended = [False]*len(targets)
+    generator = torch.Generator().manual_seed(seed)
+    for _ in range(budget):
+        scores = torch.randn(len(targets), len(tok), generator=generator)
+        mask = batched(torch.tensor(histories), scores.clone())
+        for j, singleton in enumerate(singles):
+            if ended[j]:
+                assert mask[j, singleton.eos] == 0
+                assert torch.isfinite(mask[j]).sum() == 1
+                histories[j].append(tok.pad_token_id)
+                continue
+            separate = singleton(torch.tensor([histories[j]]), scores[j:j+1].clone())
+            assert torch.equal(mask[j], separate[0])
+            assert batched.processors[j].text == singleton.text
+            assert batched.processors[j].pending == singleton.pending
+            assert batched.processors[j].seen == singleton.seen
+            assert batched.processors[j].forced_tokens == singleton.forced_tokens
+            # Identical per-row random variate, avoiding batch RNG-shape effects.
+            token = torch.multinomial(separate.softmax(-1), 1, generator=generator).item()
+            histories[j].append(token)
+            outputs[j].append(token)
+            ended[j] = token == singleton.eos
+        if all(ended):
+            break
+    assert all(ended)
+    for target, output in zip(targets, outputs):
+        result = replay(tok.decode(output, clean_up_tokenization_spaces=False))
+        assert result.valid and result.text == target
+        assert len(output) <= budget
