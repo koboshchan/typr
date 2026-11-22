@@ -156,3 +156,27 @@ For manual runs, open [the Colab notebook](notebooks/train_colab.ipynb). Start o
 `src/typr/data.py` handles loading, tokenization, and loss masks. `events.py` parses and replays streams entirely in memory. `train.py` owns fine-tuning and checkpoint recovery; `evaluate.py` owns held-out loss and generation. `baseline.py` provides the append-only comparison, and `cli.py` exposes the commands. Tests live in `tests/test_typr.py`.
 
 Only run trusted code and model artifacts. Remote model code is disabled, but exact optimizer resume uses PyTorch checkpoint deserialization and must not load untrusted checkpoints. The event replayer edits strings; it never executes stream contents. Keep tokens, raw essays, generated weights, and private logs out of Git.
+
+### v2 correction experiment
+
+`--edit-weight 4 --wait-power .35 --wait-floor .15` enables completion-only
+weighted loss. DEL/FDEL/SEL/MOVE and paste boundary tokens are upweighted.
+Rare wait buckets are **downweighted** using retained training-label frequencies;
+inverse-frequency weighting would amplify the already overpredicted long pauses.
+Defaults preserve the original unweighted objective. Prompt/padding labels remain
+masked, and causal loss is shifted exactly once. Weighted evaluation loss is not
+numerically comparable to v1's ordinary cross entropy.
+
+The 4.57.6 tokenizer warning was a local-config Mistral detection false positive.
+The v1 tokenizer's pre-tokenizer, vocabulary and merges match official Qwen3.
+The loader explicitly leaves the Qwen regex unchanged. Do not apply Mistral's
+regex replacement to this checkpoint.
+
+`scripts/gcp_v2_job.py` describes the single authorized correction experiment:
+initialize v1 final weights with a new optimizer, one epoch at 3e-5, and choose
+temperature/top-p using only 16 seeded validation essays. Batched evaluation
+raises the context to 16384 and the test batch time limit to 240 seconds. The
+wall-clock limit applies to the entire batch, not separately to each essay.
+The report includes the full requested 240-test cohort and the v1-overlap cohort
+when time permits. Decoder and time-budget differences mean this is not an
+architecture-only controlled A/B. All generated histories remain synthetic.
