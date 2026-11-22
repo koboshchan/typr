@@ -63,6 +63,18 @@ def test_fit_generate(tmp_path):
             assert stream==generate(text,m,seed)
     assert typo_kind("ba","ab")=="transposed"
 
+def test_fuzz_layer_and_span():
+    rng = random.Random(37)
+    for _ in range(200):
+        text = "".join(rng.choice("abc 你好") for _ in range(12))
+        n = rng.randint(1, min(3,len(text)))
+        from typr.events import escape
+        stream = escape(text)+"<DEL_"+str(n)+">"+escape("".join(rng.choice("ab 好") for _ in range(4)))
+        clean,_ = split_layers(stream)
+        assert replay(clean).text == replay(stream).text
+        assert replay(decode(encode(clean))).text == replay(stream).text
+
+
 def test_context():
     obs,opps = pause_observations("ab<W_500> <W_1s>x. <W_2s>\n<W_5s>y")
     assert [c for c,_ in obs]==["midword","word","sentence","paragraph"]
@@ -71,6 +83,8 @@ def test_revision_tokenization(tmp_path):
     target=encode("ca<DEL_1>t")
     tok=make_tokenizer([("ct",target)],tmp_path/"tok")
     assert "<DEL_1>" not in tok.get_vocab()
+    unseen = encode("abcdef<MOVE_-4><DEL_1>x")
+    assert encode_pair({"final_text":"axcdef","target":unseen},tok,200)
     item=encode_pair({"final_text":"ct","target":target},tok,100)
     assert item and item["labels"][0]==-100
     assert encode_pair({"final_text":"ct","target":target},tok,1) is None

@@ -14,7 +14,7 @@ from transformers import (PreTrainedTokenizerFast, AutoTokenizer, AutoModelForCa
 from .data import CompletionCollator
 from .events import parse, escape
 
-BASE_SPECIALS = ["<PAD>","<UNK>","<START>","<END>","<SPAN>","<SPAN_END>"]
+BASE_SPECIALS = ["<PAD>","<UNK>","<START>","<END>","<SPAN>","<SPAN_END>","<POS>","<POS_END>"]
 
 def make_tokenizer(pairs,path):
     specials = sorted({"<"+k+">" for _,s in pairs for k,_ in parse(s) if k != "TEXT"} | set(BASE_SPECIALS))

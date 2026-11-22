@@ -14,6 +14,8 @@ def encode(stream):
             cursor += len(s)
         elif k.startswith("MOVE_"):
             cursor += int(k[5:])
+            out.extend([("POS",""),("TEXT",str(cursor)),("POS_END","")])
+            continue
         elif k.startswith(("DEL_","FDEL_","SEL_")):
             n = int(k.split("_")[1])
             start = cursor-n if k.startswith("DEL_") else cursor
@@ -27,6 +29,18 @@ def decode(stream):
     parts, out, cursor, i = list(parse(stream)), [], 0, 0
     while i < len(parts):
         k,s = parts[i]
+        if k == "POS":
+            if i+2 >= len(parts) or parts[i+1][0] != "TEXT" or parts[i+2][0] != "POS_END":
+                raise ValueError("Malformed position")
+            value = parts[i+1][1]
+            if not value.isdecimal():
+                raise ValueError("Malformed position coordinate")
+            position = int(value)
+            delta = position-cursor
+            if delta:
+                out.append((f"MOVE_{delta:+d}",""))
+            cursor = position; i += 3
+            continue
         if k == "SPAN":
             if i+2 >= len(parts) or parts[i+1][0] != "TEXT" or parts[i+2][0] != "SPAN_END":
                 raise ValueError("Malformed span")
@@ -41,7 +55,7 @@ def decode(stream):
                 out.append((f"MOVE_{delta:+d}",""))
             out.append((f"SEL_{b-a}","")); cursor = a; i += 3
             continue
-        if k.startswith(("DEL_","FDEL_","SEL_")) or k == "SPAN_END":
+        if k.startswith(("DEL_","FDEL_","SEL_")) or k in ("SPAN_END","POS_END"):
             raise ValueError("Backspace/native delete forbidden in revision codec")
         if k == "TEXT":
             cursor += len(s)
