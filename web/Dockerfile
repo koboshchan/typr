@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 # Multistage builder/runner Dockerfile for Typr Next.js web app (./web)
 
 FROM node:22-alpine AS deps

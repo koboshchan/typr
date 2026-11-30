@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 # Multistage builder/runner Dockerfile for TyprNet v4 internal Python ML server.
 # Runs on CUDA when an NVIDIA GPU is attached (via docker-compose.gpu.yml),
 # and falls back cleanly to CPU when no CUDA device is present.
@@ -10,7 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+RUN pip install --no-cache-dir uv
 
 WORKDIR /app
 
