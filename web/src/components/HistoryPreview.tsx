@@ -185,7 +185,7 @@ export function HistoryPreview({
       {/* Scrubber & metrics footer */}
       <div className="space-y-3 border-t border-border/80 bg-muted/25 px-4 py-3.5">
         <div className="flex items-center gap-3">
-          <span className="w-14 font-mono text-xs tabular-nums text-muted-foreground">
+          <span className="min-w-14 shrink-0 whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground">
             {formatDuration(playheadMs / 1000)}
           </span>
           <Slider
@@ -201,7 +201,7 @@ export function HistoryPreview({
             }}
             className="flex-1"
           />
-          <span className="w-16 text-right font-mono text-xs tabular-nums text-muted-foreground">
+          <span className="min-w-16 shrink-0 whitespace-nowrap text-right font-mono text-xs tabular-nums text-muted-foreground">
             {formatDuration(totalDurationSec)}
           </span>
         </div>
@@ -215,6 +215,19 @@ export function HistoryPreview({
             ) : null}
             {metrics ? (
               <>
+                <Badge
+                  variant={
+                    metrics.humanScore >= 0.8
+                      ? "success-light"
+                      : metrics.humanScore >= 0.55
+                        ? "warning-light"
+                        : "destructive-light"
+                  }
+                  radius="full"
+                  className="font-mono tabular-nums"
+                >
+                  {(metrics.humanScore * 100).toFixed(1)}% Human
+                </Badge>
                 <Badge variant="outline" radius="full" className="font-mono tabular-nums">
                   {metrics.pausesPer100c} pauses/100c
                 </Badge>
