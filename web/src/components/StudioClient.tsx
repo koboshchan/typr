@@ -626,13 +626,13 @@ export function StudioClient({
                           [
                             {
                               id: "micro" as const,
-                              title: "Micro-Burst (2–5 chars)",
-                              desc: "Syllable steps · every typo & backspace flushed separately",
+                              title: "Batched 1-Letter Ops (Recommended)",
+                              desc: "1 char per insert/delete inside :batchUpdate · natural human WPM",
                             },
                             {
                               id: "per_letter" as const,
-                              title: "Per-Letter (1 char)",
-                              desc: "Single-letter steps · slower ETA within 60/min quota",
+                              title: "Live 1-Letter / Request",
+                              desc: "1 HTTP call per letter · slower ETA under 60 writes/min quota",
                             },
                           ] as const
                         ).map((opt) => {

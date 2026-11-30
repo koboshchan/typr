@@ -336,8 +336,9 @@ export function estimateOpDurationMs(
 /**
  * Estimate total realistic real-time typing duration (seconds) for an entire Codec v2 stream,
  * accounting for Google Docs' 60 writes/min REST quota under either:
- *   - "micro": 2-5 char micro-bursts (~3.3 chars/req) + separate flush for every DEL
- *   - "per_letter": 1 char/req + 1-2 chars per DEL, paced at ~52 writes/min rolling average
+ *   - "micro": Batched 1-letter ops (every char & backspace is an individual 1-char request
+ *     inside :batchUpdate, flushed on every pause/jump or ~20 sub-ops -> real human WPM!)
+ *   - "per_letter": 1 HTTP request per letter, paced at ~50 writes/min rolling average
  */
 export function estimateStreamDurationSec(
   eventsV2: string,
@@ -352,23 +353,47 @@ export function estimateStreamDurationSec(
   let naturalMs = 0;
   let totalCharsTyped = 0;
   let estimatedWrites = 0;
+  let pendingBatchSubOps = 0;
 
   for (const op of ops) {
     naturalMs += estimateOpDurationMs(op);
     if (op.op === "TEXT") {
       const len = Array.from(op.arg).length;
       totalCharsTyped += len;
-      estimatedWrites +=
-        mode === "per_letter" ? len : Math.max(1, Math.ceil(len / 3.4));
+      if (mode === "per_letter") {
+        estimatedWrites += len;
+      } else {
+        pendingBatchSubOps += len;
+        if (pendingBatchSubOps >= 20) {
+          estimatedWrites += Math.ceil(pendingBatchSubOps / 20);
+          pendingBatchSubOps = 0;
+        }
+      }
     } else if (op.op === "DEL" || op.op === "FDEL") {
       const d = Number.parseInt(op.arg, 10) || 1;
-      estimatedWrites +=
-        mode === "per_letter"
-          ? Math.max(1, Math.ceil(d / 1.5))
-          : Math.max(1, Math.ceil(d / 4));
+      if (mode === "per_letter") {
+        estimatedWrites += d;
+      } else {
+        pendingBatchSubOps += d;
+        if (pendingBatchSubOps >= 20) {
+          estimatedWrites += Math.ceil(pendingBatchSubOps / 20);
+          pendingBatchSubOps = 0;
+        }
+      }
     } else if (op.op === "SEL") {
+      if (mode === "per_letter") {
+        estimatedWrites += 1;
+      } else {
+        pendingBatchSubOps += 1;
+      }
+    } else if (mode === "micro" && pendingBatchSubOps > 0) {
+      // Pauses and cursor jumps flush the current batch of 1-letter ops
       estimatedWrites += 1;
+      pendingBatchSubOps = 0;
     }
+  }
+  if (mode === "micro" && pendingBatchSubOps > 0) {
+    estimatedWrites += 1;
   }
 
   // Rolling token bucket sustains ~50 writes/min safely below Google's 60 writes/min limit

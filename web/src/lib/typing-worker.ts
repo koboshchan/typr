@@ -163,40 +163,16 @@ async function sendWithFreshToken(
 }
 
 /**
- * Split a TEXT string into natural micro-chunks:
- *   - per_letter: 1 single Unicode codepoint per chunk
- *   - micro: 2-5 codepoints per chunk (preferring short word/space seams, never 16-char dumps)
- */
-function splitTextForMode(text: string, mode: TypingMode): string[] {
-  const chars = Array.from(text);
-  if (mode === "per_letter") {
-    return chars;
-  }
-  const chunks: string[] = [];
-  let i = 0;
-  while (i < chars.length) {
-    // Deterministic-feel jitter between 2 and 5 chars (average ~3.3 chars)
-    const targetSize = 2 + Math.floor(Math.random() * 4);
-    let end = Math.min(chars.length, i + targetSize);
-    // Prefer ending right after a space or punctuation if within window
-    for (let j = i + 1; j < end; j++) {
-      if (chars[j] === " " || chars[j] === "\n" || chars[j] === "." || chars[j] === ",") {
-        end = j + 1;
-        break;
-      }
-    }
-    chunks.push(chars.slice(i, end).join(""));
-    i = end;
-  }
-  return chunks;
-}
-
-/**
- * Execute a job against the official Google Docs REST API (`:batchUpdate`), guaranteeing:
- *   1. Typos and revisions are NEVER collapsed atomically into a single batchUpdate:
- *      every DEL / FDEL / SEL runs in its own separate batchUpdate AFTER a natural reaction pause.
- *   2. Either true per-letter (1 char/call) or natural micro-bursts (2-5 chars/call), paced by
- *      a rolling ~50 writes/min token bucket safely inside Google's 60 writes/min quota.
+ * Execute a job against the official Google Docs REST API (`:batchUpdate`), supporting:
+ *   - "micro" (default — Batched 1-Letter Ops):
+ *       Every single letter in TEXT and every single backspace in DEL/FDEL is emitted as its own
+ *       individual 1-character sub-request (`insertText` len=1 / `deleteContentRange` len=1) inside
+ *       `:batchUpdate`. Sub-requests are packed into bursts (flushed on every pause/jump or every
+ *       ~18-24 sub-ops after sleeping realistic keystroke time) so Google Docs records 1-letter
+ *       granularity for every edit and typo while staying far below the 60 writes/min quota.
+ *   - "per_letter" (Live 1-Letter / Request):
+ *       Sends each 1-character insert/delete as its own HTTP `:batchUpdate` call paced by the
+ *       rolling 50 writes/min token bucket.
  */
 async function runTypingJob(
   jobId: ObjectId,
@@ -213,13 +189,20 @@ async function runTypingJob(
   // Precompute mode-aware remaining duration from every op index
   const opEstMs = ops.map((op) => {
     const natural = estimateOpDurationMs(op);
+    if (mode === "micro") {
+      // Batched 1-letter ops run at natural human timing (rarely quota-bound)
+      let subOps = 0;
+      if (op.op === "TEXT") subOps = Array.from(op.arg).length;
+      else if (op.op === "DEL" || op.op === "FDEL") subOps = Number.parseInt(op.arg, 10) || 1;
+      else if (op.op === "SEL") subOps = 1;
+      const quotaMs = ((subOps / 20) / 50) * 60_000;
+      return Math.max(natural, quotaMs);
+    }
     let writes = 0;
     if (op.op === "TEXT") {
-      const n = Array.from(op.arg).length;
-      writes = mode === "per_letter" ? n : Math.max(1, Math.ceil(n / 3.4));
+      writes = Array.from(op.arg).length;
     } else if (op.op === "DEL" || op.op === "FDEL") {
-      const d = Number.parseInt(op.arg, 10) || 1;
-      writes = mode === "per_letter" ? Math.max(1, Math.ceil(d / 1.5)) : Math.max(1, Math.ceil(d / 4));
+      writes = Number.parseInt(op.arg, 10) || 1;
     } else if (op.op === "SEL") {
       writes = 1;
     }
@@ -283,26 +266,135 @@ async function runTypingJob(
     );
   };
 
+  // Pending 1-letter sub-requests buffer for "micro" (Batched 1-Letter Ops) mode
+  let pendingReqs: DocsBatchRequest[] = [];
+  let pendingKeystrokeMs = 0;
+
+  const flushPendingBatch = async (nextOpIndex: number, forceSync = false) => {
+    if (pendingReqs.length === 0 || handle.cancelled) return;
+    if (pendingKeystrokeMs > 0) {
+      await cancellableSleep(pendingKeystrokeMs, handle);
+      pendingKeystrokeMs = 0;
+    }
+    if (handle.cancelled) return;
+    const batch = pendingReqs;
+    pendingReqs = [];
+    await sendWithFreshToken(
+      jobId,
+      job.clerkUserId,
+      job.toDocId,
+      batch,
+      handle,
+      bucket
+    );
+    await syncProgress(nextOpIndex, forceSync);
+  };
+
   try {
     for (let i = startOpIdx; i < ops.length; i++) {
       if (handle.cancelled) break;
       const op = ops[i];
 
-      if (op.op === "TEXT") {
-        const chunks = splitTextForMode(op.arg, mode);
-        for (const chunk of chunks) {
+      if (mode === "micro") {
+        // Batched 1-Letter Ops: expand EVERY letter and EVERY backspace into its own
+        // 1-character Docs API sub-request, packed into natural pause/burst batches.
+        if (op.op === "TEXT") {
+          const chars = Array.from(op.arg);
+          for (const ch of chars) {
+            const res = state.apply({ op: "TEXT", arg: ch });
+            charsTyped += 1;
+            if (res.kind === "insert" && res.insertedText && res.utf16Start !== undefined) {
+              pendingReqs.push({
+                insertText: {
+                  location: { index: res.utf16Start + 1 },
+                  text: res.insertedText,
+                },
+              });
+              pendingKeystrokeMs +=
+                ch === "\n"
+                  ? 135
+                  : ch === " "
+                    ? 90 + Math.floor(Math.random() * 40)
+                    : 70 + Math.floor(Math.random() * 45);
+            }
+          }
+          if (pendingReqs.length >= 22) {
+            await flushPendingBatch(i + 1);
+          }
+        } else if (op.op === "DEL" || op.op === "FDEL") {
+          const totalDel = Number.parseInt(op.arg, 10) || 1;
+          pendingKeystrokeMs += 180 + Math.floor(Math.random() * 140);
+          for (let k = 0; k < totalDel; k++) {
+            const res = state.apply({ op: op.op, arg: "1" });
+            if (
+              res.kind === "delete" &&
+              res.utf16Start !== undefined &&
+              res.utf16End !== undefined &&
+              res.utf16End > res.utf16Start
+            ) {
+              pendingReqs.push({
+                deleteContentRange: {
+                  range: {
+                    startIndex: res.utf16Start + 1,
+                    endIndex: res.utf16End + 1,
+                  },
+                },
+              });
+              pendingKeystrokeMs += 55 + Math.floor(Math.random() * 35);
+            }
+          }
+          if (pendingReqs.length >= 22) {
+            await flushPendingBatch(i + 1);
+          }
+        } else if (op.op === "SEL") {
+          const res = state.apply(op);
+          if (
+            res.kind === "delete" &&
+            res.utf16Start !== undefined &&
+            res.utf16End !== undefined &&
+            res.utf16End > res.utf16Start
+          ) {
+            pendingReqs.push({
+              deleteContentRange: {
+                range: {
+                  startIndex: res.utf16Start + 1,
+                  endIndex: res.utf16End + 1,
+                },
+              },
+            });
+            pendingKeystrokeMs += 260 + Math.floor(Math.random() * 160);
+          }
+          if (pendingReqs.length >= 22) {
+            await flushPendingBatch(i + 1);
+          }
+        } else {
+          // Pause or cursor jump: flush the accumulated 1-letter batch FIRST so timestamps separate cleanly
+          await flushPendingBatch(i);
           if (handle.cancelled) break;
-          const nChars = Array.from(chunk).length;
-          // Natural human finger cadence before emitting this letter / syllable chunk
-          const cadenceMs =
-            mode === "per_letter"
-              ? 135 + Math.floor(Math.random() * 115)
-              : nChars * (75 + Math.floor(Math.random() * 35));
+          const res = state.apply(op);
+          const waitMs =
+            res.kind === "wait" || res.kind === "move"
+              ? estimateOpDurationMs(op)
+              : 0;
+          if (waitMs > 0) {
+            await cancellableSleep(waitMs, handle);
+          }
+          await syncProgress(i + 1);
+        }
+        continue;
+      }
+
+      // "per_letter" mode: 1 separate HTTP :batchUpdate request per letter / backspace
+      if (op.op === "TEXT") {
+        const chars = Array.from(op.arg);
+        for (const ch of chars) {
+          if (handle.cancelled) break;
+          const cadenceMs = 135 + Math.floor(Math.random() * 115);
           await cancellableSleep(cadenceMs, handle);
           if (handle.cancelled) break;
 
-          const res = state.apply({ op: "TEXT", arg: chunk });
-          charsTyped += nChars;
+          const res = state.apply({ op: "TEXT", arg: ch });
+          charsTyped += 1;
           if (res.kind === "insert" && res.insertedText && res.utf16Start !== undefined) {
             await sendWithFreshToken(
               jobId,
@@ -323,16 +415,11 @@ async function runTypingJob(
           await syncProgress(i);
         }
         await syncProgress(i + 1);
-      } else if (op.op === "DEL") {
-        // Pause realistically to notice the typo/phrase BEFORE backspacing in separate batchUpdates
+      } else if (op.op === "DEL" || op.op === "FDEL") {
         const totalDel = Number.parseInt(op.arg, 10) || 1;
         await cancellableSleep(260 + Math.floor(Math.random() * 220), handle);
-        let remaining = totalDel;
-        const maxStep = mode === "per_letter" ? 2 : 4;
-        while (remaining > 0 && !handle.cancelled) {
-          const step = Math.min(remaining, maxStep);
-          const res = state.apply({ op: "DEL", arg: String(step) });
-          remaining -= step;
+        for (let k = 0; k < totalDel && !handle.cancelled; k++) {
+          const res = state.apply({ op: op.op, arg: "1" });
           if (
             res.kind === "delete" &&
             res.utf16Start !== undefined &&
@@ -357,13 +444,13 @@ async function runTypingJob(
               bucket
             );
           }
-          if (remaining > 0) {
+          if (k + 1 < totalDel) {
             await cancellableSleep(110 + Math.floor(Math.random() * 90), handle);
           }
         }
         await cancellableSleep(150 + Math.floor(Math.random() * 120), handle);
         await syncProgress(i + 1);
-      } else if (op.op === "FDEL" || op.op === "SEL") {
+      } else if (op.op === "SEL") {
         await cancellableSleep(260 + Math.floor(Math.random() * 200), handle);
         const res = state.apply(op);
         if (
@@ -393,19 +480,20 @@ async function runTypingJob(
         await cancellableSleep(160 + Math.floor(Math.random() * 120), handle);
         await syncProgress(i + 1);
       } else {
-        // Wait or cursor navigation op
         const res = state.apply(op);
         const waitMs =
-          res.kind === "wait"
+          res.kind === "wait" || res.kind === "move"
             ? estimateOpDurationMs(op)
-            : res.kind === "move"
-              ? estimateOpDurationMs(op)
-              : 0;
+            : 0;
         if (waitMs > 0) {
           await cancellableSleep(waitMs, handle);
         }
         await syncProgress(i + 1);
       }
+    }
+
+    if (!handle.cancelled) {
+      await flushPendingBatch(ops.length, true);
     }
 
     if (handle.cancelled) {
