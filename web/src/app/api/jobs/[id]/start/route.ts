@@ -1,11 +1,16 @@
 import { auth } from "@clerk/nextjs/server";
 import { ObjectId } from "mongodb";
 import { NextResponse } from "next/server";
+import {
+  fetchGoogleDoc,
+  GoogleDocsError,
+  parseGoogleDocId,
+} from "@/lib/google-docs";
 import { getCollections } from "@/lib/mongo";
 import { startBackgroundTyping } from "@/lib/typing-worker";
 
 export async function POST(
-  _req: Request,
+  req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   const { userId } = await auth();
@@ -16,6 +21,16 @@ export async function POST(
   const { id } = await context.params;
   if (!ObjectId.isValid(id)) {
     return NextResponse.json({ error: "Invalid job ID." }, { status: 400 });
+  }
+
+  let body: { toDocUrl?: unknown; allowNonEmptyTarget?: unknown } = {};
+  try {
+    const raw = await req.text();
+    if (raw.trim()) {
+      body = JSON.parse(raw) as typeof body;
+    }
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
   const { jobs, googleTokens } = await getCollections();
@@ -57,6 +72,59 @@ export async function POST(
     );
   }
 
+  const suppliedUrl =
+    typeof body.toDocUrl === "string" ? body.toDocUrl.trim() : "";
+  const effectiveToUrl = suppliedUrl || job.toDocUrl;
+  const toDocId = parseGoogleDocId(effectiveToUrl);
+
+  if (!toDocId) {
+    return NextResponse.json(
+      { error: "Enter a valid Google Docs link for the target document." },
+      { status: 400 }
+    );
+  }
+  if (toDocId === job.fromDocId) {
+    return NextResponse.json(
+      { error: "Target Google Doc must be different from the source document." },
+      { status: 400 }
+    );
+  }
+
+  let toDoc: Awaited<ReturnType<typeof fetchGoogleDoc>>;
+  try {
+    toDoc = await fetchGoogleDoc(toDocId, tokenDoc.accessToken);
+  } catch (err) {
+    if (err instanceof GoogleDocsError) {
+      return NextResponse.json(
+        { error: err.message, code: err.code },
+        { status: err.status === 401 ? 401 : 400 }
+      );
+    }
+    throw err;
+  }
+
+  if (!toDoc.isEmpty && body.allowNonEmptyTarget !== true) {
+    return NextResponse.json(
+      {
+        error: `Target doc "${toDoc.title}" already contains text. Clear it first or pick an empty Google Doc.`,
+        targetNotEmpty: true,
+      },
+      { status: 409 }
+    );
+  }
+
+  await jobs.updateOne(
+    { _id: jobId },
+    {
+      $set: {
+        toDocUrl: effectiveToUrl,
+        toDocId,
+        toDocTitle: toDoc.title,
+        updatedAt: new Date(),
+      },
+    }
+  );
+
   startBackgroundTyping(jobId);
 
   const estimatedFinishAt = new Date(
@@ -66,6 +134,7 @@ export async function POST(
   return NextResponse.json({
     ok: true,
     status: "typing",
+    toDocTitle: toDoc.title,
     eta: {
       totalDurationSec: job.eta.totalDurationSec,
       remainingSec: job.eta.remainingSec ?? job.eta.totalDurationSec,

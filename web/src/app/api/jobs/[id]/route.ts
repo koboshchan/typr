@@ -4,6 +4,45 @@ import { NextResponse } from "next/server";
 import { getCollections } from "@/lib/mongo";
 import { cancelBackgroundTyping } from "@/lib/typing-worker";
 
+const ML_SERVER_URL = (
+  process.env.ML_SERVER_URL || "http://typr-ml:8000"
+).replace(/\/+$/, "");
+
+async function fetchGenProgress(jobId: string) {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    const res = await fetch(
+      `${ML_SERVER_URL}/progress/${encodeURIComponent(jobId)}`,
+      { cache: "no-store", signal: controller.signal }
+    );
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      found?: boolean;
+      phase?: string;
+      message?: string;
+      percent?: number;
+      candidate_index?: number;
+      candidate_total?: number;
+      elapsed_sec?: number;
+      eta_sec?: number | null;
+    };
+    if (!data.found) return null;
+    return {
+      phase: data.phase ?? "generating",
+      message: data.message ?? "Generating typing history…",
+      percent: data.percent ?? 0,
+      candidateIndex: data.candidate_index ?? 0,
+      candidateTotal: data.candidate_total ?? 1,
+      elapsedSec: data.elapsed_sec ?? 0,
+      etaSec: data.eta_sec ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function GET(
   _req: Request,
   context: { params: Promise<{ id: string }> }
@@ -27,6 +66,9 @@ export async function GET(
     return NextResponse.json({ error: "Job not found." }, { status: 404 });
   }
 
+  const genProgress =
+    job.status === "generating" ? await fetchGenProgress(id) : null;
+
   return NextResponse.json({
     id: job._id?.toHexString(),
     fromDocUrl: job.fromDocUrl,
@@ -40,6 +82,7 @@ export async function GET(
     metrics: job.metrics ?? null,
     eta: job.eta,
     progress: job.progress,
+    genProgress,
     error: job.error ?? null,
     createdAt: job.createdAt.toISOString(),
     updatedAt: job.updatedAt.toISOString(),

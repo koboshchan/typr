@@ -36,6 +36,7 @@ async function runGenerationInBackground(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         essay_text: essayText,
+        job_id: jobId.toHexString(),
         persona_style: "typical",
         best_of: bestOf,
       }),
@@ -107,9 +108,7 @@ export async function POST(req: Request) {
 
   let body: {
     fromDocUrl?: unknown;
-    toDocUrl?: unknown;
     bestOf?: unknown;
-    allowNonEmptyTarget?: unknown;
   };
   try {
     body = (await req.json()) as typeof body;
@@ -119,26 +118,11 @@ export async function POST(req: Request) {
 
   const fromDocUrl =
     typeof body.fromDocUrl === "string" ? body.fromDocUrl.trim() : "";
-  const toDocUrl =
-    typeof body.toDocUrl === "string" ? body.toDocUrl.trim() : "";
   const fromDocId = parseGoogleDocId(fromDocUrl);
-  const toDocId = parseGoogleDocId(toDocUrl);
 
   if (!fromDocId) {
     return NextResponse.json(
       { error: "Enter a valid Google Docs link for the source (From) document." },
-      { status: 400 }
-    );
-  }
-  if (!toDocId) {
-    return NextResponse.json(
-      { error: "Enter a valid Google Docs link for the target (To) document." },
-      { status: 400 }
-    );
-  }
-  if (fromDocId === toDocId) {
-    return NextResponse.json(
-      { error: "Source and target Google Docs must be different documents." },
       { status: 400 }
     );
   }
@@ -157,12 +141,8 @@ export async function POST(req: Request) {
   }
 
   let fromDoc: Awaited<ReturnType<typeof fetchGoogleDoc>>;
-  let toDoc: Awaited<ReturnType<typeof fetchGoogleDoc>>;
   try {
-    [fromDoc, toDoc] = await Promise.all([
-      fetchGoogleDoc(fromDocId, tokenDoc.accessToken),
-      fetchGoogleDoc(toDocId, tokenDoc.accessToken),
-    ]);
+    fromDoc = await fetchGoogleDoc(fromDocId, tokenDoc.accessToken);
   } catch (err) {
     if (err instanceof GoogleDocsError) {
       return NextResponse.json(
@@ -181,16 +161,6 @@ export async function POST(req: Request) {
     );
   }
 
-  if (!toDoc.isEmpty && body.allowNonEmptyTarget !== true) {
-    return NextResponse.json(
-      {
-        error: `Target doc "${toDoc.title}" already contains text. Clear it first or pick an empty Google Doc.`,
-        targetNotEmpty: true,
-      },
-      { status: 409 }
-    );
-  }
-
   const bestOf =
     typeof body.bestOf === "number" && Number.isInteger(body.bestOf)
       ? Math.max(1, Math.min(8, body.bestOf))
@@ -202,9 +172,9 @@ export async function POST(req: Request) {
     fromDocUrl,
     fromDocId,
     fromDocTitle: fromDoc.title,
-    toDocUrl,
-    toDocId,
-    toDocTitle: toDoc.title,
+    toDocUrl: "",
+    toDocId: "",
+    toDocTitle: "",
     sourceText: essayText,
     status: "generating",
     eta: { totalDurationSec: 0 },
@@ -226,7 +196,6 @@ export async function POST(req: Request) {
       id: insertRes.insertedId.toHexString(),
       status: "generating",
       fromDocTitle: fromDoc.title,
-      toDocTitle: toDoc.title,
       sourceChars: Array.from(essayText).length,
     },
     { status: 202 }

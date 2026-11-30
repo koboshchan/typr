@@ -90,6 +90,41 @@ class ModelManager:
         self._last_activity: float = time.monotonic()
         self._resolved_device: str = str(select_device(self.device_pref))
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._progress: dict[str, dict[str, Any]] = {}
+
+    def get_progress(self, job_id: str) -> dict[str, Any] | None:
+        return self._progress.get(job_id)
+
+    def _set_progress(
+        self,
+        job_id: str | None,
+        *,
+        phase: str,
+        message: str,
+        percent: float,
+        candidate_index: int,
+        candidate_total: int,
+        started_at: float,
+        eta_sec: float | None,
+    ) -> None:
+        if not job_id:
+            return
+        now = time.monotonic()
+        self._progress[job_id] = {
+            "phase": phase,
+            "message": message,
+            "percent": round(max(0.0, min(100.0, percent)), 1),
+            "candidate_index": candidate_index,
+            "candidate_total": candidate_total,
+            "elapsed_sec": round(max(0.0, now - started_at), 1),
+            "eta_sec": None if eta_sec is None else max(0, int(round(eta_sec))),
+            "updated_at": now,
+        }
+        # Prune stale progress entries older than 30 minutes
+        if len(self._progress) > 64:
+            cutoff = now - 1800.0
+            for k in [k for k, v in self._progress.items() if v.get("updated_at", 0) < cutoff]:
+                self._progress.pop(k, None)
 
     @property
     def is_loaded(self) -> bool:
@@ -177,6 +212,7 @@ class ModelManager:
         self,
         *,
         essay_text: str,
+        job_id: str | None = None,
         persona_style: Literal["typical", "random"] = "typical",
         best_of: int = 4,
         seed: int | None = None,
@@ -186,20 +222,71 @@ class ModelManager:
         pause_temp: float = 1.0,
         use_typo_motor: bool = True,
     ) -> dict[str, Any]:
+        req_t0 = time.monotonic()
+        n_cands = max(1, best_of)
+        prior_gen_sec = max(4.0, len(essay_text) * 0.0062 * n_cands)
+
+        self._set_progress(
+            job_id,
+            phase="queued",
+            message="Waiting for GPU worker…",
+            percent=1.0,
+            candidate_index=0,
+            candidate_total=n_cands,
+            started_at=req_t0,
+            eta_sec=prior_gen_sec + (0.0 if self._bundle is not None else 18.0),
+        )
+
         self._in_flight += 1
         try:
             async with self._lock:
                 cold_start = self._bundle is None
                 if self._bundle is None:
+                    self._set_progress(
+                        job_id,
+                        phase="loading_models",
+                        message="Loading Typr models into memory…",
+                        percent=4.0,
+                        candidate_index=0,
+                        candidate_total=n_cands,
+                        started_at=req_t0,
+                        eta_sec=prior_gen_sec + 15.0,
+                    )
                     self._bundle = await asyncio.to_thread(self._load_sync)
                 bundle = self._bundle
 
                 def _run_once() -> dict[str, Any]:
-                    t0 = time.monotonic()
+                    gen_t0 = time.monotonic()
                     rng = np.random.default_rng(seed)
                     best_out: dict[str, Any] | None = None
                     best_rank = -1.0
-                    for _ in range(max(1, best_of)):
+                    base_pct = 8.0 if cold_start else 2.0
+                    span_pct = 100.0 - base_pct
+
+                    for k in range(n_cands):
+                        cand_num = k + 1
+
+                        def _on_progress(phase: str, cand_frac: float, detail: str) -> None:
+                            overall_frac = (k + cand_frac) / n_cands
+                            elapsed_gen = max(0.05, time.monotonic() - gen_t0)
+                            prior_rem = prior_gen_sec * max(0.0, 1.0 - overall_frac)
+                            if overall_frac >= 0.05:
+                                measured_rem = elapsed_gen * (1.0 - overall_frac) / overall_frac
+                                weight = min(1.0, overall_frac / 0.25)
+                                eta = weight * measured_rem + (1.0 - weight) * prior_rem
+                            else:
+                                eta = prior_rem
+                            self._set_progress(
+                                job_id,
+                                phase=phase,
+                                message=f"Pass {cand_num}/{n_cands} · {detail}",
+                                percent=base_pct + span_pct * overall_frac,
+                                candidate_index=cand_num,
+                                candidate_total=n_cands,
+                                started_at=req_t0,
+                                eta_sec=eta,
+                            )
+
                         z = sample_writer_z(bundle, rng=rng, persona_style=persona_style)
                         cand = generate_revtypr_once(
                             bundle,
@@ -210,6 +297,7 @@ class ModelManager:
                             motor_temperature=motor_temp,
                             pause_temperature=pause_temp,
                             use_typo_motor=use_typo_motor,
+                            progress_cb=_on_progress,
                         )
                         disc_score = float(cand["human_score"])
                         q_score = (
@@ -223,6 +311,16 @@ class ModelManager:
                             best_out = cand
                             best_rank = rank
                     assert best_out is not None
+                    self._set_progress(
+                        job_id,
+                        phase="done",
+                        message="Generation complete",
+                        percent=100.0,
+                        candidate_index=n_cands,
+                        candidate_total=n_cands,
+                        started_at=req_t0,
+                        eta_sec=0.0,
+                    )
                     return {
                         "events_v2": best_out["events_v2"],
                         "exact_match": bool(best_out["exact_match"]),
@@ -230,7 +328,7 @@ class ModelManager:
                         "rank_score": float(best_out["rank_score"]),
                         "n_rev_steps": int(best_out["n_rev_steps"]),
                         "features": best_out["features"],
-                        "elapsed_s": round(time.monotonic() - t0, 2),
+                        "elapsed_s": round(time.monotonic() - gen_t0, 2),
                         "device": self._resolved_device,
                         "cold_start": cold_start,
                     }
@@ -268,6 +366,7 @@ app = FastAPI(title="Typr ML Internal Server", version="4.0.0", lifespan=lifespa
 
 class GenerateRequest(BaseModel):
     essay_text: str = Field(..., min_length=1, max_length=60000)
+    job_id: str | None = None
     persona_style: Literal["typical", "random"] = "typical"
     best_of: int = Field(default=4, ge=1, le=8)
     seed: int | None = None
@@ -276,6 +375,15 @@ class GenerateRequest(BaseModel):
     motor_temp: float = Field(default=1.0, ge=0.2, le=2.0)
     pause_temp: float = Field(default=1.0, ge=0.2, le=2.0)
     use_typo_motor: bool = True
+
+
+@app.get("/progress/{job_id}")
+async def generation_progress(job_id: str) -> dict[str, Any]:
+    """Return live generation phase, percent, and ETA without resetting idle unload timer."""
+    p = manager.get_progress(job_id)
+    if p is None:
+        return {"found": False}
+    return {"found": True, **{k: v for k, v in p.items() if k != "updated_at"}}
 
 
 @app.get("/healthz")
@@ -306,6 +414,7 @@ async def generate(req: GenerateRequest) -> dict[str, Any]:
     try:
         return await manager.generate(
             essay_text=text,
+            job_id=req.job_id,
             persona_style=req.persona_style,
             best_of=req.best_of,
             seed=req.seed,

@@ -31,6 +31,16 @@ import { HistoryPreview } from "@/components/HistoryPreview";
 import { formatDuration } from "@/lib/codec-v2";
 import type { JobMetrics, JobStatus } from "@/lib/mongo";
 
+interface GenProgress {
+  phase: string;
+  message: string;
+  percent: number;
+  candidateIndex: number;
+  candidateTotal: number;
+  elapsedSec: number;
+  etaSec: number | null;
+}
+
 interface JobSummary {
   id: string;
   fromDocUrl: string;
@@ -56,6 +66,7 @@ interface JobSummary {
     lastSyncedAt?: string;
     waitingForToken?: boolean;
   };
+  genProgress?: GenProgress | null;
   error?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -107,7 +118,6 @@ export function StudioClient({
   initialUpdatedAt,
 }: StudioClientProps) {
   const [fromDocUrl, setFromDocUrl] = useState("");
-  const [toDocUrl, setToDocUrl] = useState("");
   const [connected, setConnected] = useState(initialConnected);
   const [isFresh, setIsFresh] = useState(initialIsFresh);
   const [tokenUpdatedAt, setTokenUpdatedAt] = useState<string | null>(
@@ -115,8 +125,13 @@ export function StudioClient({
   );
 
   const [submitting, setSubmitting] = useState(false);
+  const [genError, setGenError] = useState<string | null>(null);
+
+  // Target doc prompt is only shown AFTER user clicks "Start Typr in Background" on a ready history
+  const [showTargetPrompt, setShowTargetPrompt] = useState(false);
+  const [toDocUrl, setToDocUrl] = useState("");
   const [startingBg, setStartingBg] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
   const [targetNotEmpty, setTargetNotEmpty] = useState(false);
 
   const [jobs, setJobs] = useState<JobSummary[]>([]);
@@ -166,12 +181,23 @@ export function StudioClient({
     const timer = setInterval(() => {
       void fetchJobDetail(activeJob.id);
       void fetchJobList();
-    }, 2000);
+    }, 1500);
     return () => clearInterval(timer);
   }, [activeJob, fetchJobDetail, fetchJobList]);
 
-  async function handleGenerate(allowNonEmptyTarget = false) {
-    setError(null);
+  function selectJob(jobId: string) {
+    setShowTargetPrompt(false);
+    setStartError(null);
+    setTargetNotEmpty(false);
+    void fetchJobDetail(jobId).then((detail) => {
+      if (detail) setToDocUrl(detail.toDocUrl || "");
+    });
+  }
+
+  async function handleGenerate() {
+    setGenError(null);
+    setShowTargetPrompt(false);
+    setStartError(null);
     setTargetNotEmpty(false);
     setSubmitting(true);
     try {
@@ -180,47 +206,65 @@ export function StudioClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           fromDocUrl,
-          toDocUrl,
           bestOf: 4,
-          allowNonEmptyTarget,
         }),
       });
       const data = (await res.json()) as {
         id?: string;
         error?: string;
-        targetNotEmpty?: boolean;
       };
       if (!res.ok) {
-        if (data.targetNotEmpty) setTargetNotEmpty(true);
-        setError(data.error || "Could not start generation.");
+        setGenError(data.error || "Could not start generation.");
         return;
       }
       if (data.id) {
+        setToDocUrl("");
         await fetchJobDetail(data.id);
         await fetchJobList();
       }
     } catch {
-      setError("Network error while contacting Typr server.");
+      setGenError("Network error while contacting Typr server.");
     } finally {
       setSubmitting(false);
     }
   }
 
-  async function handleStartBackground() {
+  function handleOpenTargetPrompt() {
     if (!activeJob) return;
-    setError(null);
+    setToDocUrl(activeJob.toDocUrl || "");
+    setStartError(null);
+    setTargetNotEmpty(false);
+    setShowTargetPrompt(true);
+  }
+
+  async function handleStartBackground(allowNonEmptyTarget = false) {
+    if (!activeJob) return;
+    setStartError(null);
+    setTargetNotEmpty(false);
     setStartingBg(true);
     try {
       const res = await fetch(`/api/jobs/${activeJob.id}/start`, {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          toDocUrl,
+          allowNonEmptyTarget,
+        }),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json()) as {
+        error?: string;
+        targetNotEmpty?: boolean;
+      };
       if (!res.ok) {
-        setError(data.error || "Failed to start background typing.");
+        if (data.targetNotEmpty) setTargetNotEmpty(true);
+        setStartError(data.error || "Failed to start background typing.");
         return;
       }
+      setShowTargetPrompt(false);
       await fetchJobDetail(activeJob.id);
       await fetchJobList();
+    } catch {
+      setStartError("Network error while starting background typing.");
     } finally {
       setStartingBg(false);
     }
@@ -233,6 +277,7 @@ export function StudioClient({
         const data = (await res.json()) as { deleted?: boolean };
         if (data.deleted) {
           setActiveJob(null);
+          setShowTargetPrompt(false);
         } else {
           await fetchJobDetail(jobId);
         }
@@ -241,7 +286,7 @@ export function StudioClient({
     }
   }
 
-  const progressPct =
+  const typingProgressPct =
     activeJob && activeJob.progress.totalOps > 0
       ? Math.min(
           100,
@@ -251,6 +296,9 @@ export function StudioClient({
           )
         )
       : 0;
+
+  const genProgress = activeJob?.genProgress ?? null;
+  const genPct = Math.round(genProgress?.percent ?? 2);
 
   return (
     <div className="mx-auto max-w-4xl space-y-8 px-4 py-8 sm:px-6 sm:py-10">
@@ -262,7 +310,7 @@ export function StudioClient({
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Generate a human writing process from a finished Google Doc, preview
-            it, then stream it into an empty doc in the background.
+            it, then choose a target doc to type into in the background.
           </p>
         </div>
 
@@ -307,62 +355,33 @@ export function StudioClient({
         </Alert>
       ) : null}
 
-      {/* Document Links Form */}
+      {/* Step 1: Source Document Input Only */}
       <Card className="border-border/80 shadow-xs">
         <CardHeader className="pb-4">
-          <CardTitle className="text-base">Documents</CardTitle>
+          <CardTitle className="text-base">Source Document</CardTitle>
           <CardDescription>
-            Paste the filled Google Doc to read from and the empty Google Doc
-            Typr will type into.
+            Paste the filled Google Doc to generate a human typing history from.
+            You&apos;ll choose the destination doc after previewing.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
-              <Label htmlFor="from-doc">From Doc (filled essay)</Label>
-              <Input
-                id="from-doc"
-                type="url"
-                placeholder="https://docs.google.com/document/d/.../edit"
-                value={fromDocUrl}
-                onChange={(e) => setFromDocUrl(e.target.value)}
-                disabled={submitting}
-              />
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="to-doc">To Doc (empty target)</Label>
-              <Input
-                id="to-doc"
-                type="url"
-                placeholder="https://docs.google.com/document/d/.../edit"
-                value={toDocUrl}
-                onChange={(e) => setToDocUrl(e.target.value)}
-                disabled={submitting}
-              />
-            </div>
+          <div className="space-y-2">
+            <Label htmlFor="from-doc">From Doc (filled essay)</Label>
+            <Input
+              id="from-doc"
+              type="url"
+              placeholder="https://docs.google.com/document/d/.../edit"
+              value={fromDocUrl}
+              onChange={(e) => setFromDocUrl(e.target.value)}
+              disabled={submitting}
+            />
           </div>
 
-          {error ? (
-            <Alert variant={targetNotEmpty ? "warning" : "destructive"}>
+          {genError ? (
+            <Alert variant="destructive">
               <AlertCircle className="size-4" />
-              <AlertTitle>
-                {targetNotEmpty ? "Target document is not empty" : "Action needed"}
-              </AlertTitle>
-              <AlertDescription className="space-y-2">
-                <p>{error}</p>
-                {targetNotEmpty ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => handleGenerate(true)}
-                    disabled={submitting}
-                  >
-                    Generate anyway
-                  </Button>
-                ) : null}
-              </AlertDescription>
+              <AlertTitle>Action needed</AlertTitle>
+              <AlertDescription>{genError}</AlertDescription>
             </Alert>
           ) : null}
 
@@ -374,8 +393,8 @@ export function StudioClient({
             </p>
             <Button
               type="button"
-              onClick={() => handleGenerate(false)}
-              disabled={submitting || !fromDocUrl.trim() || !toDocUrl.trim()}
+              onClick={handleGenerate}
+              disabled={submitting || !fromDocUrl.trim()}
               className="gap-2"
             >
               {submitting ? (
@@ -394,13 +413,15 @@ export function StudioClient({
         </CardContent>
       </Card>
 
-      {/* Active Job: Generating / Preview / Background Typing */}
+      {/* Active Job: Live Generation Progress / Preview / Deferred Target Doc / Background Typing */}
       {activeJob ? (
         <section className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="text-lg font-semibold tracking-tight text-foreground">
-                {activeJob.fromDocTitle} → {activeJob.toDocTitle}
+                {activeJob.toDocTitle
+                  ? `${activeJob.fromDocTitle} → ${activeJob.toDocTitle}`
+                  : activeJob.fromDocTitle}
               </h2>
               <Badge
                 variant={statusBadgeVariant(activeJob.status)}
@@ -410,29 +431,61 @@ export function StudioClient({
               </Badge>
             </div>
 
-            <a
-              href={activeJob.toDocUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-            >
-              <span>Open Target Doc</span>
-              <ExternalLink className="size-3.5" />
-            </a>
+            {activeJob.toDocUrl ? (
+              <a
+                href={activeJob.toDocUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+              >
+                <span>Open Target Doc</span>
+                <ExternalLink className="size-3.5" />
+              </a>
+            ) : null}
           </div>
 
+          {/* Live Generation Progress Bar + ETA */}
           {activeJob.status === "generating" ? (
-            <Card className="border-border/80">
-              <CardContent className="flex items-center gap-4 py-8">
-                <Loader2 className="size-5 shrink-0 animate-spin text-primary" />
-                <div>
-                  <p className="text-sm font-medium text-foreground">
-                    Generating authentic typing history on Typr ML…
-                  </p>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    If the model server was idle for over 5 minutes, it is
-                    loading weights back into memory first (~10–40s total).
-                  </p>
+            <Card className="border-border/80 shadow-xs">
+              <CardContent className="space-y-4 py-6">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <Loader2 className="size-4 shrink-0 animate-spin text-primary" />
+                    <span className="text-sm font-medium text-foreground">
+                      {genProgress?.message ||
+                        "Starting Typr model worker…"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 font-mono text-xs tabular-nums text-muted-foreground">
+                    {genProgress?.etaSec !== null &&
+                    genProgress?.etaSec !== undefined ? (
+                      <span>
+                        ETA ~{formatDuration(genProgress.etaSec)} remaining
+                      </span>
+                    ) : (
+                      <span>Estimating ETA…</span>
+                    )}
+                    <span className="font-medium text-foreground">
+                      {genPct}%
+                    </span>
+                  </div>
+                </div>
+
+                <Progress value={genPct} />
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <span>
+                    {activeJob.progress.totalChars.toLocaleString()} source
+                    characters
+                    {genProgress?.candidateTotal
+                      ? ` · evaluating ${genProgress.candidateTotal} human drafts`
+                      : ""}
+                  </span>
+                  {genProgress?.elapsedSec ? (
+                    <span className="font-mono tabular-nums">
+                      Elapsed {formatDuration(genProgress.elapsedSec)}
+                    </span>
+                  ) : null}
                 </div>
               </CardContent>
             </Card>
@@ -478,12 +531,14 @@ export function StudioClient({
                         })}
                       </span>
                     ) : null}
-                    <span>{progressPct}%</span>
+                    <span>{typingProgressPct}%</span>
                   </div>
                 </div>
 
                 <Progress
-                  value={activeJob.status === "completed" ? 100 : progressPct}
+                  value={
+                    activeJob.status === "completed" ? 100 : typingProgressPct
+                  }
                 />
 
                 <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
@@ -511,47 +566,120 @@ export function StudioClient({
             </Card>
           ) : null}
 
-          {/* Ready Action Bar: ETA + Start Typr in Background */}
+          {/* Ready Action Bar: Deferred Target Doc Prompt on Click */}
           {activeJob.status === "ready" || activeJob.status === "cancelled" ? (
             <Card className="border-primary/25 bg-accent/35 shadow-xs">
-              <CardContent className="flex flex-col gap-4 py-4 sm:flex-row sm:items-center sm:justify-between">
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-                    <Clock className="size-4 text-primary" />
-                    <span>
-                      Estimated background typing ETA:{" "}
-                      <span className="font-mono tabular-nums">
-                        {formatDuration(activeJob.eta.totalDurationSec)}
+              <CardContent className="space-y-4 py-4">
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                      <Clock className="size-4 text-primary" />
+                      <span>
+                        Estimated background typing ETA:{" "}
+                        <span className="font-mono tabular-nums">
+                          {formatDuration(activeJob.eta.totalDurationSec)}
+                        </span>
                       </span>
-                    </span>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Preview the writing history below. When ready, click to
+                      choose an empty Google Doc and start typing in the
+                      background.
+                    </p>
                   </div>
-                  <p className="text-xs text-muted-foreground">
-                    Streams natural keystroke bursts, pauses, and revisions into{" "}
-                    <strong className="font-medium text-foreground">
-                      {activeJob.toDocTitle}
-                    </strong>{" "}
-                    using your auto-refreshed Apps Script OAuth token.
-                  </p>
-                </div>
 
-                <Button
-                  type="button"
-                  onClick={handleStartBackground}
-                  disabled={startingBg}
-                  className="shrink-0 gap-2"
-                >
-                  {startingBg ? (
-                    <>
-                      <Loader2 className="size-4 animate-spin" />
-                      <span>Starting…</span>
-                    </>
-                  ) : (
-                    <>
+                  {!showTargetPrompt ? (
+                    <Button
+                      type="button"
+                      onClick={handleOpenTargetPrompt}
+                      className="shrink-0 gap-2"
+                    >
                       <Play className="size-4" />
                       <span>Start Typr in Background</span>
-                    </>
-                  )}
-                </Button>
+                    </Button>
+                  ) : null}
+                </div>
+
+                {showTargetPrompt ? (
+                  <div className="space-y-3 rounded-xl border border-border bg-card p-4">
+                    <div className="space-y-2">
+                      <Label htmlFor="to-doc">
+                        Target Google Doc (empty document to type into)
+                      </Label>
+                      <Input
+                        id="to-doc"
+                        type="url"
+                        placeholder="https://docs.google.com/document/d/.../edit"
+                        value={toDocUrl}
+                        onChange={(e) => setToDocUrl(e.target.value)}
+                        disabled={startingBg}
+                        autoFocus
+                      />
+                    </div>
+
+                    {startError ? (
+                      <Alert
+                        variant={targetNotEmpty ? "warning" : "destructive"}
+                      >
+                        <AlertCircle className="size-4" />
+                        <AlertTitle>
+                          {targetNotEmpty
+                            ? "Target document is not empty"
+                            : "Could not start typing"}
+                        </AlertTitle>
+                        <AlertDescription className="space-y-2">
+                          <p>{startError}</p>
+                          {targetNotEmpty ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => handleStartBackground(true)}
+                              disabled={startingBg}
+                            >
+                              Type anyway
+                            </Button>
+                          ) : null}
+                        </AlertDescription>
+                      </Alert>
+                    ) : null}
+
+                    <div className="flex items-center justify-end gap-2">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setShowTargetPrompt(false);
+                          setStartError(null);
+                          setTargetNotEmpty(false);
+                        }}
+                        disabled={startingBg}
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => handleStartBackground(false)}
+                        disabled={startingBg || !toDocUrl.trim()}
+                        className="gap-1.5"
+                      >
+                        {startingBg ? (
+                          <>
+                            <Loader2 className="size-3.5 animate-spin" />
+                            <span>Starting…</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="size-3.5" />
+                            <span>Begin Typing in Background</span>
+                          </>
+                        )}
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
               </CardContent>
             </Card>
           ) : null}
@@ -584,19 +712,22 @@ export function StudioClient({
               >
                 <button
                   type="button"
-                  onClick={() => void fetchJobDetail(job.id)}
+                  onClick={() => selectJob(job.id)}
                   className="flex min-w-0 flex-1 items-center gap-3 text-left"
                 >
                   <FileText className="size-4 shrink-0 text-muted-foreground" />
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-medium text-foreground">
-                      {job.fromDocTitle} → {job.toDocTitle}
+                      {job.toDocTitle
+                        ? `${job.fromDocTitle} → ${job.toDocTitle}`
+                        : job.fromDocTitle}
                     </p>
                     <p className="mt-0.5 font-mono text-xs tabular-nums text-muted-foreground">
                       {job.eta.totalDurationSec > 0
                         ? `ETA ${formatDuration(
                             job.status === "typing"
-                              ? (job.eta.remainingSec ?? job.eta.totalDurationSec)
+                              ? (job.eta.remainingSec ??
+                                  job.eta.totalDurationSec)
                               : job.eta.totalDurationSec
                           )}`
                         : "Generating…"}

@@ -20,7 +20,7 @@ import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import torch
@@ -160,11 +160,15 @@ def generate_revtypr_once(
     motor_temperature: float = 1.0,
     pause_temperature: float = 1.0,
     use_typo_motor: bool = True,
+    progress_cb: Callable[[str, float, str], None] | None = None,
 ) -> dict[str, Any]:
     """Run one pure-raw RevTypr v4 pass (100% exact by construction, zero post-editing)."""
     target = final_essay.rstrip()
     if z is None:
         z = sample_writer_z(bundle)
+
+    if progress_cb:
+        progress_cb("layer1_structure", 0.02, "Planning revisions & abandoned drafts")
 
     # Layer 1: Reverse-Time Structural Un-Editing -> 100% exact macro stream (wait-free)
     macro_no_wait, rev_steps = generate_reverse_plan(
@@ -176,27 +180,41 @@ def generate_revtypr_once(
         old_text_temperature=old_text_temperature,
     )
 
+    if progress_cb:
+        progress_cb("layer2_motor", 0.15, "Simulating keystroke bursts & typos")
+
     # Layer 2: Character-level Typo & Local-Recovery expansion (wait-free, exact)
     if use_typo_motor and bundle.typo_motor is not None:
         clean_macro, typo_segs = decompose_no_wait_stream(macro_no_wait, soft_anchor=True)
         z_cpu = z.detach().cpu()
-        expanded_segs = [
-            bundle.typo_motor.generate_segment(
-                seg.clean_text,
-                z_cpu,
-                temperature=motor_temperature,
-                top_p=1.0,
-                enforce_exact=True,
-                raw_sampling=False,
-                allow_waits=False,
+        total_seg_chars = max(1, sum(len(seg.clean_text) for seg in typo_segs))
+        done_seg_chars = 0
+        n_segs = len(typo_segs)
+        expanded_segs: list[str] = []
+        for si, seg in enumerate(typo_segs, 1):
+            expanded_segs.append(
+                bundle.typo_motor.generate_segment(
+                    seg.clean_text,
+                    z_cpu,
+                    temperature=motor_temperature,
+                    top_p=1.0,
+                    enforce_exact=True,
+                    raw_sampling=False,
+                    allow_waits=False,
+                )
             )
-            for seg in typo_segs
-        ]
+            done_seg_chars += len(seg.clean_text)
+            if progress_cb:
+                frac = 0.15 + 0.79 * (done_seg_chars / total_seg_chars)
+                progress_cb("layer2_motor", frac, f"Simulating typing bursts ({si}/{n_segs})")
         # Strip any accidental waits if reusing a v2 motor checkpoint
         expanded_segs = [strip_waits_with_targets(s)[0] for s in expanded_segs]
         full_no_wait = recompose_v2(clean_macro, expanded_segs)
     else:
         full_no_wait = macro_no_wait
+
+    if progress_cb:
+        progress_cb("layer3_pauses", 0.95, "Adding natural pause rhythm")
 
     # Layer 3: Unified Global PauseNet (unbiased temp=1.0, strictly text-invariant)
     final_v2 = bundle.pause_net.add_pauses_to_stream(
@@ -205,6 +223,9 @@ def generate_revtypr_once(
         temperature=pause_temperature,
         soft_anchor=True,
     )
+
+    if progress_cb:
+        progress_cb("scoring", 1.0, "Scoring realism")
 
     replayed = decode_v2(final_v2, soft_anchor=True)
     exact_match = replayed == target
