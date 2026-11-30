@@ -7,9 +7,16 @@ import {
   type V2Op,
 } from "@/lib/codec-v2";
 import {
+  countPlanOpsAndDuration,
+  executeDocFillPlan,
+  type PlanProgressState,
+} from "@/lib/doc-executor";
+import {
   batchUpdateGoogleDoc,
+  fetchGoogleDocRaw,
   GoogleDocsError,
   type DocsBatchRequest,
+  type GoogleDocResponse,
 } from "@/lib/google-docs";
 
 interface ActiveJobHandle {
@@ -47,8 +54,7 @@ async function cancellableSleep(
 
 /**
  * Rolling token-bucket rate limiter staying safely under Google Docs API's documented
- * 60 writes/minute/user quota (~50 writes/min sustained, burst capacity 7 rapid calls
- * so short words and typos animate at natural 140-260ms cadence).
+ * 60 writes/minute/user quota (~50 writes/min sustained, burst capacity 7 rapid calls).
  */
 class DocsQuotaBucket {
   private tokens: number;
@@ -84,22 +90,15 @@ class DocsQuotaBucket {
 }
 
 /**
- * Send one Google Docs batchUpdate with fresh-token lookup from MongoDB and automatic
- * 401 (wait for 30-min Apps Script refresh) + 429 (exponential backoff) handling.
+ * Helper to execute an authenticated Google Docs API call with fresh-token lookup
+ * from MongoDB + automatic 401 (wait for 30-min Apps Script refresh) + 429 backoff.
  */
-async function sendWithFreshToken(
+async function callDocsWithFreshToken<T>(
   jobId: ObjectId,
   clerkUserId: string,
-  docId: string,
-  requests: DocsBatchRequest[],
   handle: ActiveJobHandle,
-  bucket: DocsQuotaBucket
-): Promise<boolean> {
-  if (requests.length === 0 || handle.cancelled) return false;
-
-  await bucket.acquire(handle);
-  if (handle.cancelled) return false;
-
+  fn: (accessToken: string) => Promise<T>
+): Promise<{ ok: true; value: T } | { ok: false }> {
   const { googleTokens, jobs } = await getCollections();
   let rateLimitAttempts = 0;
   let waitingForRefreshSince: number | null = null;
@@ -126,14 +125,14 @@ async function sendWithFreshToken(
     }
 
     try {
-      await batchUpdateGoogleDoc(docId, accessToken, requests);
+      const value = await fn(accessToken);
       if (waitingForRefreshSince !== null) {
         await jobs.updateOne(
           { _id: jobId },
           { $set: { "progress.waitingForToken": false, updatedAt: new Date() } }
         );
       }
-      return true;
+      return { ok: true, value };
     } catch (err) {
       if (err instanceof GoogleDocsError && err.code === "RATE_LIMITED") {
         rateLimitAttempts += 1;
@@ -161,16 +160,46 @@ async function sendWithFreshToken(
       throw err;
     }
   }
-  return false;
+  return { ok: false };
+}
+
+async function sendWithFreshToken(
+  jobId: ObjectId,
+  clerkUserId: string,
+  docId: string,
+  requests: DocsBatchRequest[],
+  handle: ActiveJobHandle,
+  bucket: DocsQuotaBucket
+): Promise<boolean> {
+  if (requests.length === 0 || handle.cancelled) return false;
+  await bucket.acquire(handle);
+  if (handle.cancelled) return false;
+  const res = await callDocsWithFreshToken(jobId, clerkUserId, handle, (tok) =>
+    batchUpdateGoogleDoc(docId, tok, requests)
+  );
+  return res.ok;
+}
+
+async function fetchRawWithFreshToken(
+  jobId: ObjectId,
+  clerkUserId: string,
+  docId: string,
+  handle: ActiveJobHandle
+): Promise<GoogleDocResponse> {
+  const res = await callDocsWithFreshToken(jobId, clerkUserId, handle, (tok) =>
+    fetchGoogleDocRaw(docId, tok)
+  );
+  if (!res.ok) {
+    throw new Error("Cancelled while fetching target document structure.");
+  }
+  return res.value;
 }
 
 /**
- * Execute a job against the official Google Docs REST API (`:batchUpdate`) using Batched 1-Letter Ops:
- *   Every single letter in TEXT and every single backspace in DEL/FDEL is emitted as its own
- *   individual 1-character sub-request (`insertText` len=1 / `deleteContentRange` len=1) inside
- *   `:batchUpdate`. Sub-requests are packed into natural bursts (flushed on every pause/jump or
- *   every ~22 sub-ops after sleeping realistic keystroke time) so Google Docs records 1-letter
- *   granularity for every edit and typo while keeping real human WPM safely under 60 writes/min.
+ * Execute a job against the official Google Docs REST API (`:batchUpdate`) using Batched 1-Letter Ops.
+ * Supports both:
+ *   - Multi-slot `fillPlan` jobs (Template Diff, Formatting, Colors, Lists, Tables & New Rows)
+ *   - Legacy single-stream `eventsV2` jobs
  */
 async function runTypingJob(
   jobId: ObjectId,
@@ -190,18 +219,191 @@ async function runTypingJob(
 
   const { jobs } = await getCollections();
   const job = await jobs.findOne({ _id: jobId });
-  if (!job || !job.eventsV2) return;
+  if (!job || (!job.fillPlan && !job.eventsV2)) return;
 
-  const ops: V2Op[] = parseV2(job.eventsV2);
+  const bucket = new DocsQuotaBucket(50, 7);
+
+  // -------------------------------------------------------------------------
+  // Path A: Modern Structural Fill Plan (Template Diff + Formatting + Tables)
+  // -------------------------------------------------------------------------
+  if (job.fillPlan) {
+    const plan = job.fillPlan;
+    const planStats = countPlanOpsAndDuration(plan);
+    const totalDurationMs = planStats.totalDurationSec * 1000;
+    const startedAt = job.eta?.startedAt ?? new Date();
+
+    const initProgress: Partial<PlanProgressState> = {
+      currentStepIndex: job.progress?.currentStepIndex ?? 0,
+      slotOpIndex: job.progress?.slotOpIndex ?? 0,
+      slotBaseIndex: job.progress?.slotBaseIndex,
+      cumulativeDelta: job.progress?.cumulativeDelta ?? 0,
+      globalOpIndex: job.progress?.currentOpIndex ?? 0,
+      charsTyped: job.progress?.charsTyped ?? 0,
+    };
+
+    const estimateRemainingMs = (globalOp: number): number => {
+      const frac = Math.max(
+        0,
+        Math.min(1, 1 - globalOp / Math.max(1, planStats.totalOps))
+      );
+      return Math.round(totalDurationMs * frac);
+    };
+
+    const initRemMs = estimateRemainingMs(initProgress.globalOpIndex ?? 0);
+    await jobs.updateOne(
+      { _id: jobId },
+      {
+        $set: {
+          status: "typing",
+          error: undefined,
+          "eta.startedAt": startedAt,
+          "eta.totalDurationSec": planStats.totalDurationSec,
+          "eta.remainingSec": Math.max(0, Math.round(initRemMs / 1000)),
+          "eta.estimatedFinishAt": new Date(Date.now() + initRemMs),
+          "progress.totalOps": planStats.totalOps,
+          "progress.waitingForToken": false,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    let lastDbSyncMs = Date.now();
+    try {
+      const result = await executeDocFillPlan(plan, initProgress, {
+        isCancelled: () => handle.cancelled,
+        sleep: (ms) => cancellableSleep(ms, handle),
+        sendBatch: (reqs) =>
+          sendWithFreshToken(
+            jobId,
+            job.clerkUserId,
+            job.toDocId,
+            reqs,
+            handle,
+            bucket
+          ),
+        fetchRawDoc: () =>
+          fetchRawWithFreshToken(jobId, job.clerkUserId, job.toDocId, handle),
+        onProgress: async (st, force = false) => {
+          const now = Date.now();
+          if (!force && now - lastDbSyncMs < 1500) return;
+          lastDbSyncMs = now;
+          const remMs = estimateRemainingMs(st.globalOpIndex);
+          await jobs.updateOne(
+            { _id: jobId },
+            {
+              $set: {
+                "progress.currentOpIndex": st.globalOpIndex,
+                "progress.currentStepIndex": st.currentStepIndex,
+                "progress.slotOpIndex": st.slotOpIndex,
+                "progress.slotBaseIndex": st.slotBaseIndex,
+                "progress.cumulativeDelta": st.cumulativeDelta,
+                "progress.charsTyped": st.charsTyped,
+                "progress.lastSyncedAt": new Date(),
+                "eta.remainingSec": Math.max(0, Math.round(remMs / 1000)),
+                "eta.estimatedFinishAt": new Date(now + remMs),
+                updatedAt: new Date(),
+              },
+            }
+          );
+        },
+      });
+
+      if (!result.completed || handle.cancelled) {
+        if (handle.stopReason === "paused") {
+          const remMs = estimateRemainingMs(result.state.globalOpIndex);
+          await jobs.updateOne(
+            { _id: jobId },
+            {
+              $set: {
+                status: "paused",
+                "progress.currentOpIndex": result.state.globalOpIndex,
+                "progress.currentStepIndex": result.state.currentStepIndex,
+                "progress.slotOpIndex": result.state.slotOpIndex,
+                "progress.slotBaseIndex": result.state.slotBaseIndex,
+                "progress.cumulativeDelta": result.state.cumulativeDelta,
+                "progress.charsTyped": result.state.charsTyped,
+                "progress.lastSyncedAt": new Date(),
+                "progress.waitingForToken": false,
+                "eta.remainingSec": Math.max(0, Math.round(remMs / 1000)),
+                updatedAt: new Date(),
+              },
+            }
+          );
+        } else {
+          await jobs.updateOne(
+            { _id: jobId },
+            {
+              $set: {
+                status: "cancelled",
+                "progress.currentOpIndex": 0,
+                "progress.currentSubOffset": 0,
+                "progress.currentStepIndex": 0,
+                "progress.slotOpIndex": 0,
+                "progress.slotBaseIndex": undefined,
+                "progress.cumulativeDelta": 0,
+                "progress.charsTyped": 0,
+                "progress.waitingForToken": false,
+                "eta.remainingSec": 0,
+                updatedAt: new Date(),
+              },
+            }
+          );
+        }
+        return;
+      }
+
+      await jobs.updateOne(
+        { _id: jobId },
+        {
+          $set: {
+            status: "completed",
+            "progress.currentOpIndex": planStats.totalOps,
+            "progress.currentStepIndex": plan.steps.length,
+            "progress.slotOpIndex": 0,
+            "progress.charsTyped": result.state.charsTyped,
+            "progress.lastSyncedAt": new Date(),
+            "progress.waitingForToken": false,
+            "eta.remainingSec": 0,
+            "eta.estimatedFinishAt": new Date(),
+            updatedAt: new Date(),
+          },
+        }
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await jobs.updateOne(
+        { _id: jobId },
+        {
+          $set: {
+            status: "failed",
+            error: message,
+            "progress.waitingForToken": false,
+            updatedAt: new Date(),
+          },
+        }
+      );
+    } finally {
+      const active = getActiveJobs();
+      if (active.get(jobId.toHexString()) === handle) {
+        active.delete(jobId.toHexString());
+      }
+    }
+    return;
+  }
+
+  // -------------------------------------------------------------------------
+  // Path B: Legacy single-stream jobs (backwards-compatible)
+  // -------------------------------------------------------------------------
+  const ops: V2Op[] = parseV2(job.eventsV2!);
   const startOpIdx = Math.max(0, job.progress?.currentOpIndex ?? 0);
   const startSubOffset = Math.max(0, job.progress?.currentSubOffset ?? 0);
 
-  // Precompute remaining duration from every op index
   const opEstMs = ops.map((op) => {
     const natural = estimateOpDurationMs(op);
     let subOps = 0;
     if (op.op === "TEXT") subOps = Array.from(op.arg).length;
-    else if (op.op === "DEL" || op.op === "FDEL") subOps = Number.parseInt(op.arg, 10) || 1;
+    else if (op.op === "DEL" || op.op === "FDEL")
+      subOps = Number.parseInt(op.arg, 10) || 1;
     else if (op.op === "SEL") subOps = 1;
     const quotaMs = ((subOps / 22) / 50) * 60_000;
     return Math.max(natural, quotaMs);
@@ -212,7 +414,6 @@ async function runTypingJob(
     suffixMs[i] = suffixMs[i + 1] + opEstMs[i];
   }
 
-  // Rebuild shadow EditorState up to (startOpIdx, startSubOffset) for 100% character-exact resume
   const state = new EditorState();
   let charsTyped = 0;
   for (let i = 0; i < startOpIdx && i < ops.length; i++) {
@@ -230,14 +431,16 @@ async function runTypingJob(
         charsTyped += 1;
       }
     } else if (partialOp.op === "DEL" || partialOp.op === "FDEL") {
-      const nDel = Math.min(startSubOffset, Number.parseInt(partialOp.arg, 10) || 1);
+      const nDel = Math.min(
+        startSubOffset,
+        Number.parseInt(partialOp.arg, 10) || 1
+      );
       for (let k = 0; k < nDel; k++) {
         state.apply({ op: partialOp.op, arg: "1" });
       }
     }
   }
 
-  // Track exact committed progress (only updated after Google Docs confirms the write!)
   let committedOpIndex = startOpIdx;
   let committedSubOffset = startSubOffset;
   let committedCharsTyped = charsTyped;
@@ -252,7 +455,9 @@ async function runTypingJob(
         error: undefined,
         "eta.startedAt": startedAt,
         "eta.remainingSec": totalRemSec,
-        "eta.estimatedFinishAt": new Date(Date.now() + (suffixMs[startOpIdx] ?? 0)),
+        "eta.estimatedFinishAt": new Date(
+          Date.now() + (suffixMs[startOpIdx] ?? 0)
+        ),
         "progress.currentOpIndex": committedOpIndex,
         "progress.currentSubOffset": committedSubOffset,
         "progress.charsTyped": committedCharsTyped,
@@ -263,9 +468,7 @@ async function runTypingJob(
     }
   );
 
-  const bucket = new DocsQuotaBucket(50, 7);
   let lastDbSyncMs = Date.now();
-
   const syncProgress = async (
     nextOpIndex: number,
     nextSubOffset = 0,
@@ -293,7 +496,6 @@ async function runTypingJob(
     );
   };
 
-  // Pending 1-letter sub-requests buffer
   let pendingReqs: DocsBatchRequest[] = [];
   let pendingKeystrokeMs = 0;
   let pendingCharsDelta = 0;
@@ -329,15 +531,17 @@ async function runTypingJob(
       const op = ops[i];
       const subStart = i === startOpIdx ? startSubOffset : 0;
 
-      // Expand EVERY letter and EVERY backspace into its own 1-character Docs API sub-request,
-      // packed into natural pause/burst batches.
       if (op.op === "TEXT") {
         const chars = Array.from(op.arg).slice(subStart);
         for (const ch of chars) {
           const res = state.apply({ op: "TEXT", arg: ch });
           charsTyped += 1;
           pendingCharsDelta += 1;
-          if (res.kind === "insert" && res.insertedText && res.utf16Start !== undefined) {
+          if (
+            res.kind === "insert" &&
+            res.insertedText &&
+            res.utf16Start !== undefined
+          ) {
             pendingReqs.push({
               insertText: {
                 location: { index: res.utf16Start + 1 },
@@ -402,7 +606,6 @@ async function runTypingJob(
           await flushPendingBatch(i + 1);
         }
       } else {
-        // Pause or cursor jump: flush the accumulated 1-letter batch FIRST so timestamps separate cleanly
         await flushPendingBatch(i);
         if (handle.cancelled) break;
         const res = state.apply(op);

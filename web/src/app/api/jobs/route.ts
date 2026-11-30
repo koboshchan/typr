@@ -16,6 +16,8 @@ export async function GET() {
         projection: {
           eventsV2: 0,
           sourceText: 0,
+          "fillPlan.steps": 0,
+          templateSnapshot: 0,
         },
       }
     )
@@ -29,6 +31,9 @@ export async function GET() {
       fromDocUrl: j.fromDocUrl,
       fromDocId: j.fromDocId,
       fromDocTitle: j.fromDocTitle,
+      templateDocUrl: j.templateDocUrl ?? null,
+      templateDocTitle: j.templateDocTitle ?? null,
+      fillPlanSummary: j.fillPlan?.summary ?? null,
       toDocUrl: j.toDocUrl,
       toDocId: j.toDocId,
       toDocTitle: j.toDocTitle,

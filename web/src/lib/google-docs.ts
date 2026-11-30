@@ -31,25 +31,172 @@ export function parseGoogleDocId(input: string): string | null {
   return null;
 }
 
-interface DocsParagraphElement {
-  textRun?: { content?: string };
+export interface DocsRgbColor {
+  red?: number;
+  green?: number;
+  blue?: number;
 }
 
-interface DocsStructuralElement {
-  paragraph?: { elements?: DocsParagraphElement[] };
-  table?: {
-    tableRows?: Array<{
-      tableCells?: Array<{ content?: DocsStructuralElement[] }>;
+export interface DocsOptionalColor {
+  color?: {
+    rgbColor?: DocsRgbColor;
+  };
+}
+
+export interface DocsDimension {
+  magnitude?: number;
+  unit?: string;
+}
+
+export interface DocsTextStyle {
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strikethrough?: boolean;
+  smallCaps?: boolean;
+  backgroundColor?: DocsOptionalColor;
+  foregroundColor?: DocsOptionalColor;
+  fontSize?: DocsDimension;
+  weightedFontFamily?: {
+    fontFamily?: string;
+    weight?: number;
+  };
+  baselineOffset?: string;
+  link?: {
+    url?: string;
+    bookmarkId?: string;
+    headingId?: string;
+  };
+}
+
+export interface DocsParagraphBorder {
+  color?: DocsOptionalColor;
+  width?: DocsDimension;
+  padding?: DocsDimension;
+  dashStyle?: string;
+}
+
+export interface DocsParagraphStyle {
+  namedStyleType?: string;
+  alignment?: string;
+  lineSpacing?: number;
+  direction?: string;
+  spacingMode?: string;
+  spaceAbove?: DocsDimension;
+  spaceBelow?: DocsDimension;
+  indentFirstLine?: DocsDimension;
+  indentStart?: DocsDimension;
+  indentEnd?: DocsDimension;
+  keepLinesTogether?: boolean;
+  keepWithNext?: boolean;
+  shading?: {
+    backgroundColor?: DocsOptionalColor;
+  };
+  borderTop?: DocsParagraphBorder;
+  borderBottom?: DocsParagraphBorder;
+  borderLeft?: DocsParagraphBorder;
+  borderRight?: DocsParagraphBorder;
+}
+
+export interface DocsBullet {
+  listId?: string;
+  nestingLevel?: number;
+}
+
+export interface DocsParagraphElement {
+  startIndex?: number;
+  endIndex?: number;
+  textRun?: {
+    content?: string;
+    textStyle?: DocsTextStyle;
+  };
+}
+
+export interface DocsTableCellBorder {
+  color?: DocsOptionalColor;
+  width?: DocsDimension;
+  dashStyle?: string;
+}
+
+export interface DocsTableCellStyle {
+  backgroundColor?: DocsOptionalColor;
+  borderLeft?: DocsTableCellBorder;
+  borderRight?: DocsTableCellBorder;
+  borderTop?: DocsTableCellBorder;
+  borderBottom?: DocsTableCellBorder;
+  paddingLeft?: DocsDimension;
+  paddingRight?: DocsDimension;
+  paddingTop?: DocsDimension;
+  paddingBottom?: DocsDimension;
+  contentAlignment?: string;
+}
+
+export interface DocsTableCell {
+  startIndex?: number;
+  endIndex?: number;
+  content?: DocsStructuralElement[];
+  tableCellStyle?: DocsTableCellStyle;
+}
+
+export interface DocsTableRow {
+  startIndex?: number;
+  endIndex?: number;
+  tableCells?: DocsTableCell[];
+  tableRowStyle?: {
+    minRowHeight?: DocsDimension;
+    tableHeader?: boolean;
+    preventOverflow?: boolean;
+  };
+}
+
+export interface DocsTable {
+  rows?: number;
+  columns?: number;
+  tableRows?: DocsTableRow[];
+  tableStyle?: {
+    tableColumnProperties?: Array<{
+      widthType?: string;
+      width?: DocsDimension;
     }>;
   };
 }
 
-interface GoogleDocResponse {
+export interface DocsStructuralElement {
+  startIndex?: number;
+  endIndex?: number;
+  paragraph?: {
+    elements?: DocsParagraphElement[];
+    paragraphStyle?: DocsParagraphStyle;
+    bullet?: DocsBullet;
+  };
+  table?: DocsTable;
+  sectionBreak?: Record<string, unknown>;
+}
+
+export interface DocsListProperties {
+  nestingLevels?: Array<{
+    glyphType?: string;
+    glyphFormat?: string;
+    glyphSymbol?: string;
+    bulletAlignment?: string;
+    indentFirstLine?: DocsDimension;
+    indentStart?: DocsDimension;
+  }>;
+}
+
+export interface GoogleDocResponse {
   documentId: string;
   title?: string;
+  revisionId?: string;
   body?: {
     content?: DocsStructuralElement[];
   };
+  lists?: Record<
+    string,
+    {
+      listProperties?: DocsListProperties;
+    }
+  >;
 }
 
 function extractElementsText(elements: DocsStructuralElement[] | undefined): string {
@@ -116,15 +263,10 @@ function classifyError(status: number, body: string): GoogleDocsError {
   );
 }
 
-export async function fetchGoogleDoc(
+export async function fetchGoogleDocRaw(
   docId: string,
   accessToken: string
-): Promise<{
-  documentId: string;
-  title: string;
-  text: string;
-  isEmpty: boolean;
-}> {
+): Promise<GoogleDocResponse> {
   const res = await fetch(
     `https://docs.googleapis.com/v1/documents/${encodeURIComponent(docId)}`,
     {
@@ -138,7 +280,20 @@ export async function fetchGoogleDoc(
     const body = await res.text().catch(() => "");
     throw classifyError(res.status, body);
   }
-  const doc = (await res.json()) as GoogleDocResponse;
+  return (await res.json()) as GoogleDocResponse;
+}
+
+export async function fetchGoogleDoc(
+  docId: string,
+  accessToken: string
+): Promise<{
+  documentId: string;
+  title: string;
+  text: string;
+  isEmpty: boolean;
+  raw: GoogleDocResponse;
+}> {
+  const doc = await fetchGoogleDocRaw(docId, accessToken);
   // Google Docs always includes a single trailing newline at the end of the body
   const raw = extractElementsText(doc.body?.content);
   const text = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
@@ -146,7 +301,8 @@ export async function fetchGoogleDoc(
     documentId: doc.documentId,
     title: doc.title || "Untitled Document",
     text: text.replace(/\r\n/g, "\n"),
-    isEmpty: text.trim().length === 0,
+    isEmpty: text.trim().length === 0 && !(doc.body?.content ?? []).some((e) => Boolean(e.table)),
+    raw: doc,
   };
 }
 
@@ -160,6 +316,63 @@ export type DocsBatchRequest =
   | {
       deleteContentRange: {
         range: { startIndex: number; endIndex: number };
+      };
+    }
+  | {
+      updateTextStyle: {
+        range: { startIndex: number; endIndex: number };
+        textStyle: DocsTextStyle;
+        fields: string;
+      };
+    }
+  | {
+      updateParagraphStyle: {
+        range: { startIndex: number; endIndex: number };
+        paragraphStyle: DocsParagraphStyle;
+        fields: string;
+      };
+    }
+  | {
+      createParagraphBullets: {
+        range: { startIndex: number; endIndex: number };
+        bulletPreset: string;
+      };
+    }
+  | {
+      deleteParagraphBullets: {
+        range: { startIndex: number; endIndex: number };
+      };
+    }
+  | {
+      insertTable: {
+        rows: number;
+        columns: number;
+        location: { index: number };
+      };
+    }
+  | {
+      insertTableRow: {
+        tableCellLocation: {
+          tableStartLocation: { index: number };
+          rowIndex: number;
+          columnIndex: number;
+        };
+        insertBelow: boolean;
+      };
+    }
+  | {
+      updateTableCellStyle: {
+        tableRange: {
+          tableCellLocation: {
+            tableStartLocation: { index: number };
+            rowIndex: number;
+            columnIndex: number;
+          };
+          rowSpan: number;
+          columnSpan: number;
+        };
+        tableCellStyle: DocsTableCellStyle;
+        fields: string;
       };
     };
 

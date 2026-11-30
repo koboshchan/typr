@@ -1,4 +1,5 @@
 import { MongoClient, type Collection, type Db, type ObjectId } from "mongodb";
+import type { DocFillPlan, TemplateSnapshot } from "./doc-diff";
 
 export interface UserDoc {
   _id?: ObjectId;
@@ -43,12 +44,17 @@ export interface JobDoc {
   fromDocUrl: string;
   fromDocId: string;
   fromDocTitle: string;
+  templateDocUrl?: string;
+  templateDocId?: string;
+  templateDocTitle?: string;
+  templateSnapshot?: TemplateSnapshot;
   toDocUrl: string;
   toDocId: string;
   toDocTitle: string;
   sourceText: string;
   status: JobStatus;
   eventsV2?: string;
+  fillPlan?: DocFillPlan;
   metrics?: JobMetrics;
   eta: {
     totalDurationSec: number;
@@ -59,6 +65,10 @@ export interface JobDoc {
   progress: {
     currentOpIndex: number;
     currentSubOffset?: number;
+    currentStepIndex?: number;
+    slotOpIndex?: number;
+    slotBaseIndex?: number;
+    cumulativeDelta?: number;
     totalOps: number;
     charsTyped: number;
     totalChars: number;

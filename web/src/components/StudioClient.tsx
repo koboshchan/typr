@@ -42,11 +42,23 @@ interface GenProgress {
   etaSec: number | null;
 }
 
+interface FillPlanSummary {
+  textSlots: number;
+  tableCellSlots: number;
+  newTables: number;
+  addedTableRows: number;
+  styleOnlyUpdates: number;
+  totalCharsToType: number;
+}
+
 interface JobSummary {
   id: string;
   fromDocUrl: string;
   fromDocId: string;
   fromDocTitle: string;
+  templateDocUrl?: string | null;
+  templateDocTitle?: string | null;
+  fillPlanSummary?: FillPlanSummary | null;
   toDocUrl: string;
   toDocId: string;
   toDocTitle: string;
@@ -123,6 +135,7 @@ export function StudioClient({
   initialUpdatedAt,
 }: StudioClientProps) {
   const [fromDocUrl, setFromDocUrl] = useState("");
+  const [templateDocUrl, setTemplateDocUrl] = useState("");
   const [connected, setConnected] = useState(initialConnected);
   const [isFresh, setIsFresh] = useState(initialIsFresh);
   const [tokenUpdatedAt, setTokenUpdatedAt] = useState<string | null>(
@@ -140,6 +153,7 @@ export function StudioClient({
   const [typingActionError, setTypingActionError] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [targetNotEmpty, setTargetNotEmpty] = useState(false);
+  const [templateMismatch, setTemplateMismatch] = useState(false);
 
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [activeJob, setActiveJob] = useState<JobSummary | null>(null);
@@ -214,6 +228,7 @@ export function StudioClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           fromDocUrl,
+          templateDocUrl: templateDocUrl.trim() || undefined,
           bestOf: 4,
         }),
       });
@@ -242,6 +257,7 @@ export function StudioClient({
     setToDocUrl(activeJob.toDocUrl || "");
     setStartError(null);
     setTargetNotEmpty(false);
+    setTemplateMismatch(false);
     setShowTargetPrompt(true);
   }
 
@@ -249,6 +265,7 @@ export function StudioClient({
     if (!activeJob) return;
     setStartError(null);
     setTargetNotEmpty(false);
+    setTemplateMismatch(false);
     setStartingBg(true);
     try {
       const res = await fetch(`/api/jobs/${activeJob.id}/start`, {
@@ -262,9 +279,11 @@ export function StudioClient({
       const data = (await res.json()) as {
         error?: string;
         targetNotEmpty?: boolean;
+        templateMismatch?: boolean;
       };
       if (!res.ok) {
         if (data.targetNotEmpty) setTargetNotEmpty(true);
+        if (data.templateMismatch) setTemplateMismatch(true);
         setStartError(data.error || "Failed to start background typing.");
         return;
       }
@@ -414,18 +433,19 @@ export function StudioClient({
         </Alert>
       ) : null}
 
-      {/* Step 1: Source Document Input Only */}
+      {/* Step 1: Source & Optional Template Document Input */}
       <Card className="border-border/80 shadow-xs">
         <CardHeader className="pb-4">
-          <CardTitle className="text-base">Source Document</CardTitle>
+          <CardTitle className="text-base">Source Documents</CardTitle>
           <CardDescription>
-            Paste the filled Google Doc to generate a human typing history from.
-            You&apos;ll choose the destination doc after previewing.
+            Paste your filled Google Doc. Optionally add a blank Template Doc to
+            diff &amp; generate only the missing sections (including inside
+            tables), preserving all text styles, colors, lists, and tables.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-2">
-            <Label htmlFor="from-doc">From Doc (filled essay)</Label>
+            <Label htmlFor="from-doc">From Doc (filled document)</Label>
             <Input
               id="from-doc"
               type="url"
@@ -434,6 +454,28 @@ export function StudioClient({
               onChange={(e) => setFromDocUrl(e.target.value)}
               disabled={submitting}
             />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="template-doc">
+              Template Doc{" "}
+              <span className="font-normal text-muted-foreground">
+                (optional — empty/starter version)
+              </span>
+            </Label>
+            <Input
+              id="template-doc"
+              type="url"
+              placeholder="https://docs.google.com/document/d/.../edit (leave blank for full doc)"
+              value={templateDocUrl}
+              onChange={(e) => setTemplateDocUrl(e.target.value)}
+              disabled={submitting}
+            />
+            <p className="text-xs text-muted-foreground">
+              If set, Typr only generates what&apos;s missing compared to the
+              Template Doc. The target doc you type into must match the Template
+              Doc exactly.
+            </p>
           </div>
 
           {genError ? (
@@ -692,9 +734,36 @@ export function StudioClient({
                       </span>
                     </div>
                     <p className="text-xs text-muted-foreground">
-                      Preview the writing history below. When ready, click to
-                      choose an empty Google Doc and start typing in the
-                      background.
+                      {activeJob.templateDocTitle ? (
+                        <>
+                          Template diff from{" "}
+                          <span className="font-medium text-foreground">
+                            {activeJob.templateDocTitle}
+                          </span>
+                          {activeJob.fillPlanSummary ? (
+                            <>
+                              {" · "}
+                              {activeJob.fillPlanSummary.textSlots} missing{" "}
+                              {activeJob.fillPlanSummary.textSlots === 1
+                                ? "section"
+                                : "sections"}
+                              {activeJob.fillPlanSummary.tableCellSlots > 0
+                                ? ` (${activeJob.fillPlanSummary.tableCellSlots} table ${activeJob.fillPlanSummary.tableCellSlots === 1 ? "cell" : "cells"})`
+                                : ""}
+                              {activeJob.fillPlanSummary.newTables > 0
+                                ? ` + ${activeJob.fillPlanSummary.newTables} new ${activeJob.fillPlanSummary.newTables === 1 ? "table" : "tables"}`
+                                : ""}
+                            </>
+                          ) : null}
+                          . Target doc must match the Template Doc exactly.
+                        </>
+                      ) : (
+                        <>
+                          Preview the writing history below. When ready, click
+                          to choose an empty Google Doc and start typing in the
+                          background (formatting &amp; tables preserved).
+                        </>
+                      )}
                     </p>
                   </div>
 
@@ -714,7 +783,9 @@ export function StudioClient({
                   <div className="space-y-3 rounded-xl border border-border bg-card p-4">
                     <div className="space-y-2">
                       <Label htmlFor="to-doc">
-                        Target Google Doc (empty document to type into)
+                        {activeJob.templateDocTitle
+                          ? `Target Google Doc (must match "${activeJob.templateDocTitle}" exactly)`
+                          : "Target Google Doc (empty document to type into)"}
                       </Label>
                       <Input
                         id="to-doc"
@@ -725,6 +796,13 @@ export function StudioClient({
                         disabled={startingBg}
                         autoFocus
                       />
+                      {activeJob.templateDocTitle ? (
+                        <p className="text-xs text-muted-foreground">
+                          Can be a separate copy of your Template Doc (e.g. File
+                          → Make a copy), as long as its text and tables match
+                          the template identically.
+                        </p>
+                      ) : null}
                     </div>
 
                     {startError ? (
@@ -733,13 +811,15 @@ export function StudioClient({
                       >
                         <AlertCircle className="size-4" />
                         <AlertTitle>
-                          {targetNotEmpty
-                            ? "Target document is not empty"
-                            : "Could not start typing"}
+                          {templateMismatch
+                            ? "Target document does not match Template Doc"
+                            : targetNotEmpty
+                              ? "Target document is not empty"
+                              : "Could not start typing"}
                         </AlertTitle>
                         <AlertDescription className="space-y-2">
                           <p>{startError}</p>
-                          {targetNotEmpty ? (
+                          {targetNotEmpty && !templateMismatch ? (
                             <Button
                               type="button"
                               size="sm"

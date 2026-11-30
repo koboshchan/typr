@@ -3,7 +3,13 @@ import https from "node:https";
 import { auth } from "@clerk/nextjs/server";
 import { ObjectId } from "mongodb";
 import { NextResponse } from "next/server";
-import { estimateStreamDurationSec } from "@/lib/codec-v2";
+import {
+  computeDocFillPlan,
+  createEmptyGoogleDoc,
+  parseGoogleDoc,
+  type DocFillPlan,
+} from "@/lib/doc-diff";
+import { countPlanOpsAndDuration } from "@/lib/doc-executor";
 import {
   fetchGoogleDoc,
   GoogleDocsError,
@@ -51,7 +57,9 @@ function postJsonLongTimeout(
       }
     );
     req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`ML server timed out after ${Math.round(timeoutMs / 1000)}s`));
+      req.destroy(
+        new Error(`ML server timed out after ${Math.round(timeoutMs / 1000)}s`)
+      );
     });
     req.on("error", reject);
     req.write(data);
@@ -70,46 +78,125 @@ interface MlGenerateResponse {
   features: Record<string, number>;
 }
 
-async function runGenerationInBackground(
+async function runPlanGenerationInBackground(
   jobId: ObjectId,
-  essayText: string,
-  bestOf: number
+  fillPlan: DocFillPlan,
+  requestedBestOf: number
 ): Promise<void> {
   const { jobs } = await getCollections();
   try {
-    const res = await postJsonLongTimeout(`${ML_SERVER_URL}/generate`, {
-      essay_text: essayText,
-      job_id: jobId.toHexString(),
-      persona_style: "typical",
-      best_of: bestOf,
-    });
+    const textSteps = fillPlan.steps.filter(
+      (s): s is Extract<DocFillPlan["steps"][number], { kind: "text_slot" }> =>
+        s.kind === "text_slot"
+    );
+    const longSlotCount = textSteps.filter(
+      (s) => Array.from(s.text.trim()).length >= 25
+    ).length;
 
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(
-        `ML server returned ${res.status}: ${res.body.slice(0, 300)}`
+    let weightSum = 0;
+    let pausesAcc = 0;
+    let editsAcc = 0;
+    let burstAcc = 0;
+    let midAcc = 0;
+    let jumpsAcc = 0;
+    let smvAcc = 0;
+    let humanAcc = 0;
+    let allExact = true;
+    const previewParts: string[] = [];
+
+    for (const step of textSteps) {
+      const trimmed = step.text.trim();
+      if (!trimmed) {
+        // Whitespace-only slot: type literally as leadingLiteral with empty ML stream
+        step.leadingLiteral = `${step.leadingLiteral}${step.text}`;
+        step.text = "";
+        step.eventsV2 = "";
+        continue;
+      }
+
+      // Move leading/trailing whitespace into literal prefix/suffix so ML operates on
+      // clean coreText while preserving 100% exact UTF-16 alignment with styleRuns!
+      const leadMatch = step.text.match(/^\s*/)?.[0] ?? "";
+      const trailMatch = step.text.match(/\s*$/)?.[0] ?? "";
+      const coreText = step.text.slice(
+        leadMatch.length,
+        step.text.length - trailMatch.length
       );
+
+      if (!coreText) {
+        step.leadingLiteral = `${step.leadingLiteral}${step.text}`;
+        step.text = "";
+        step.eventsV2 = "";
+        continue;
+      }
+
+      if (leadMatch) {
+        step.leadingLiteral = `${step.leadingLiteral}${leadMatch}`;
+      }
+      if (trailMatch) {
+        step.trailingLiteral = `${trailMatch}${step.trailingLiteral}`;
+      }
+      step.text = coreText;
+
+      const charLen = Array.from(coreText).length;
+      const slotBestOf =
+        charLen < 25
+          ? 1
+          : longSlotCount >= 4
+            ? Math.min(2, requestedBestOf)
+            : requestedBestOf;
+
+      const res = await postJsonLongTimeout(`${ML_SERVER_URL}/generate`, {
+        essay_text: coreText,
+        job_id: jobId.toHexString(),
+        persona_style: "typical",
+        best_of: slotBestOf,
+      });
+
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(
+          `ML server returned ${res.status}: ${res.body.slice(0, 300)}`
+        );
+      }
+
+      const ml = JSON.parse(res.body) as MlGenerateResponse;
+      step.eventsV2 = ml.events_v2;
+      previewParts.push(step.eventsV2);
+
+      const f = ml.features || {};
+      const w = Math.max(1, charLen);
+      weightSum += w;
+      pausesAcc += (f.pauses_per_100c ?? 0) * w;
+      editsAcc += (f.edits_per_100c ?? 0) * w;
+      burstAcc += (f.burst_len_mean ?? 0) * w;
+      midAcc += (f.mid_doc_edit_frac ?? 0) * w;
+      jumpsAcc += (f.jumps_per_1kc ?? 0) * w;
+      smvAcc += (f.small_moves_per_1kc ?? 0) * w;
+      humanAcc += (ml.human_score ?? 0) * w;
+      if (!ml.exact_match) allExact = false;
     }
 
-    const ml = JSON.parse(res.body) as MlGenerateResponse;
+    const previewEventsV2 = previewParts.join("<JUMP_END><W_2s>\n\n");
     const { totalDurationSec, totalOps, totalCharsTyped } =
-      estimateStreamDurationSec(ml.events_v2);
+      countPlanOpsAndDuration(fillPlan);
 
-    const f = ml.features || {};
+    const denom = Math.max(1, weightSum);
     await jobs.updateOne(
       { _id: jobId },
       {
         $set: {
           status: "ready",
-          eventsV2: ml.events_v2,
+          eventsV2: previewEventsV2,
+          fillPlan,
           metrics: {
-            pausesPer100c: Number((f.pauses_per_100c ?? 0).toFixed(2)),
-            editsPer100c: Number((f.edits_per_100c ?? 0).toFixed(2)),
-            burstLenMean: Number((f.burst_len_mean ?? 0).toFixed(2)),
-            midDocEditFrac: Number((f.mid_doc_edit_frac ?? 0).toFixed(3)),
-            jumpsPer1kc: Number((f.jumps_per_1kc ?? 0).toFixed(2)),
-            smallMovesPer1kc: Number((f.small_moves_per_1kc ?? 0).toFixed(2)),
-            humanScore: Number((ml.human_score ?? 0).toFixed(4)),
-            exactMatch: Boolean(ml.exact_match),
+            pausesPer100c: Number((pausesAcc / denom).toFixed(2)),
+            editsPer100c: Number((editsAcc / denom).toFixed(2)),
+            burstLenMean: Number((burstAcc / denom).toFixed(2)),
+            midDocEditFrac: Number((midAcc / denom).toFixed(3)),
+            jumpsPer1kc: Number((jumpsAcc / denom).toFixed(2)),
+            smallMovesPer1kc: Number((smvAcc / denom).toFixed(2)),
+            humanScore: Number((humanAcc / denom).toFixed(4)),
+            exactMatch: allExact,
           },
           eta: {
             totalDurationSec,
@@ -117,6 +204,10 @@ async function runGenerationInBackground(
           },
           progress: {
             currentOpIndex: 0,
+            currentSubOffset: 0,
+            currentStepIndex: 0,
+            slotOpIndex: 0,
+            cumulativeDelta: 0,
             totalOps,
             charsTyped: 0,
             totalChars: totalCharsTyped,
@@ -148,6 +239,7 @@ export async function POST(req: Request) {
 
   let body: {
     fromDocUrl?: unknown;
+    templateDocUrl?: unknown;
     bestOf?: unknown;
   };
   try {
@@ -167,6 +259,25 @@ export async function POST(req: Request) {
     );
   }
 
+  const templateDocUrl =
+    typeof body.templateDocUrl === "string" ? body.templateDocUrl.trim() : "";
+  let templateDocId: string | null = null;
+  if (templateDocUrl) {
+    templateDocId = parseGoogleDocId(templateDocUrl);
+    if (!templateDocId) {
+      return NextResponse.json(
+        { error: "Enter a valid Google Docs link for the Template document (or leave it blank)." },
+        { status: 400 }
+      );
+    }
+    if (templateDocId === fromDocId) {
+      return NextResponse.json(
+        { error: "Template Doc must be a different document from the filled From Doc." },
+        { status: 400 }
+      );
+    }
+  }
+
   const { googleTokens, jobs } = await getCollections();
   const tokenDoc = await googleTokens.findOne({ clerkUserId: userId });
   if (!tokenDoc?.accessToken) {
@@ -181,8 +292,12 @@ export async function POST(req: Request) {
   }
 
   let fromDoc: Awaited<ReturnType<typeof fetchGoogleDoc>>;
+  let templateDoc: Awaited<ReturnType<typeof fetchGoogleDoc>> | null = null;
   try {
     fromDoc = await fetchGoogleDoc(fromDocId, tokenDoc.accessToken);
+    if (templateDocId) {
+      templateDoc = await fetchGoogleDoc(templateDocId, tokenDoc.accessToken);
+    }
   } catch (err) {
     if (err instanceof GoogleDocsError) {
       return NextResponse.json(
@@ -193,10 +308,26 @@ export async function POST(req: Request) {
     throw err;
   }
 
-  const essayText = fromDoc.text.trim();
-  if (!essayText) {
+  if (fromDoc.isEmpty) {
     return NextResponse.json(
       { error: "The source (From) Google Doc is empty." },
+      { status: 400 }
+    );
+  }
+
+  const parsedFrom = parseGoogleDoc(fromDoc.raw);
+  const parsedTemplate = parseGoogleDoc(
+    templateDoc ? templateDoc.raw : createEmptyGoogleDoc()
+  );
+  const fillPlan = computeDocFillPlan(parsedTemplate, parsedFrom);
+
+  if (fillPlan.steps.length === 0) {
+    return NextResponse.json(
+      {
+        error: templateDoc
+          ? "No differences found between the Template Doc and the From Doc."
+          : "Nothing to generate from the source document.",
+      },
       { status: 400 }
     );
   }
@@ -212,31 +343,46 @@ export async function POST(req: Request) {
     fromDocUrl,
     fromDocId,
     fromDocTitle: fromDoc.title,
+    ...(templateDoc && templateDocId
+      ? {
+          templateDocUrl,
+          templateDocId,
+          templateDocTitle: templateDoc.title,
+          templateSnapshot: parsedTemplate.snapshot,
+        }
+      : {}),
     toDocUrl: "",
     toDocId: "",
     toDocTitle: "",
-    sourceText: essayText,
+    sourceText: fromDoc.text.trim(),
+    fillPlan,
     status: "generating",
     eta: { totalDurationSec: 0 },
     progress: {
       currentOpIndex: 0,
+      currentSubOffset: 0,
+      currentStepIndex: 0,
+      slotOpIndex: 0,
+      cumulativeDelta: 0,
       totalOps: 0,
       charsTyped: 0,
-      totalChars: Array.from(essayText).length,
+      totalChars: fillPlan.summary.totalCharsToType,
     },
     createdAt: now,
     updatedAt: now,
   });
 
-  // Fire-and-forget generation against internal http://typr-ml:8000/generate
-  void runGenerationInBackground(insertRes.insertedId, essayText, bestOf);
+  // Fire-and-forget multi-slot generation against internal http://typr-ml:8000/generate
+  void runPlanGenerationInBackground(insertRes.insertedId, fillPlan, bestOf);
 
   return NextResponse.json(
     {
       id: insertRes.insertedId.toHexString(),
       status: "generating",
       fromDocTitle: fromDoc.title,
-      sourceChars: Array.from(essayText).length,
+      templateDocTitle: templateDoc?.title ?? null,
+      fillPlanSummary: fillPlan.summary,
+      sourceChars: fillPlan.summary.totalCharsToType,
     },
     { status: 202 }
   );

@@ -2,6 +2,8 @@ import { auth } from "@clerk/nextjs/server";
 import { ObjectId } from "mongodb";
 import { NextResponse } from "next/server";
 import { estimateStreamDurationSec } from "@/lib/codec-v2";
+import { compareTemplateMatch, parseGoogleDoc } from "@/lib/doc-diff";
+import { countPlanOpsAndDuration } from "@/lib/doc-executor";
 import {
   fetchGoogleDoc,
   GoogleDocsError,
@@ -44,7 +46,7 @@ export async function POST(
   if (!job) {
     return NextResponse.json({ error: "Job not found." }, { status: 404 });
   }
-  if (!job.eventsV2) {
+  if (!job.eventsV2 && !job.fillPlan) {
     return NextResponse.json(
       { error: "Typing history is not generated yet." },
       { status: 409 }
@@ -107,7 +109,19 @@ export async function POST(
     throw err;
   }
 
-  if (!toDoc.isEmpty && body.allowNonEmptyTarget !== true) {
+  if (job.templateSnapshot) {
+    const parsedTo = parseGoogleDoc(toDoc.raw);
+    const match = compareTemplateMatch(job.templateSnapshot, parsedTo.snapshot);
+    if (!match.ok) {
+      return NextResponse.json(
+        {
+          error: `Target doc "${toDoc.title}" does not match the Template Doc exactly: ${match.reason}`,
+          templateMismatch: true,
+        },
+        { status: 409 }
+      );
+    }
+  } else if (!toDoc.isEmpty && body.allowNonEmptyTarget !== true) {
     return NextResponse.json(
       {
         error: `Target doc "${toDoc.title}" already contains text. Clear it first or pick an empty Google Doc.`,
@@ -117,7 +131,9 @@ export async function POST(
     );
   }
 
-  const modeEta = estimateStreamDurationSec(job.eventsV2);
+  const modeEta = job.fillPlan
+    ? countPlanOpsAndDuration(job.fillPlan)
+    : estimateStreamDurationSec(job.eventsV2!);
 
   await jobs.updateOne(
     { _id: jobId },
@@ -128,6 +144,10 @@ export async function POST(
         toDocTitle: toDoc.title,
         "progress.currentOpIndex": 0,
         "progress.currentSubOffset": 0,
+        "progress.currentStepIndex": 0,
+        "progress.slotOpIndex": 0,
+        "progress.slotBaseIndex": undefined,
+        "progress.cumulativeDelta": 0,
         "progress.charsTyped": 0,
         "progress.waitingForToken": false,
         "eta.totalDurationSec": modeEta.totalDurationSec,
