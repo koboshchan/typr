@@ -28,8 +28,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { HistoryPreview } from "@/components/HistoryPreview";
-import { formatDuration } from "@/lib/codec-v2";
-import type { JobMetrics, JobStatus } from "@/lib/mongo";
+import { estimateStreamDurationSec, formatDuration } from "@/lib/codec-v2";
+import type { JobMetrics, JobStatus, TypingMode } from "@/lib/mongo";
 
 interface GenProgress {
   phase: string;
@@ -130,6 +130,7 @@ export function StudioClient({
   // Target doc prompt is only shown AFTER user clicks "Start Typr in Background" on a ready history
   const [showTargetPrompt, setShowTargetPrompt] = useState(false);
   const [toDocUrl, setToDocUrl] = useState("");
+  const [typingMode, setTypingMode] = useState<TypingMode>("micro");
   const [startingBg, setStartingBg] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   const [targetNotEmpty, setTargetNotEmpty] = useState(false);
@@ -248,6 +249,7 @@ export function StudioClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           toDocUrl,
+          typingMode,
           allowNonEmptyTarget,
         }),
       });
@@ -615,6 +617,59 @@ export function StudioClient({
                         disabled={startingBg}
                         autoFocus
                       />
+                    </div>
+
+                    <div className="space-y-2">
+                      <Label>Typing Pace (Google Docs API · ≤ 50 writes/min)</Label>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {(
+                          [
+                            {
+                              id: "micro" as const,
+                              title: "Micro-Burst (2–5 chars)",
+                              desc: "Syllable steps · every typo & backspace flushed separately",
+                            },
+                            {
+                              id: "per_letter" as const,
+                              title: "Per-Letter (1 char)",
+                              desc: "Single-letter steps · slower ETA within 60/min quota",
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const modeEta = activeJob.eventsV2
+                            ? estimateStreamDurationSec(
+                                activeJob.eventsV2,
+                                opt.id
+                              ).totalDurationSec
+                            : activeJob.eta.totalDurationSec;
+                          const selected = typingMode === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              disabled={startingBg}
+                              onClick={() => setTypingMode(opt.id)}
+                              className={`rounded-xl border p-3 text-left transition-colors ${
+                                selected
+                                  ? "border-primary bg-accent/50"
+                                  : "border-border bg-background hover:bg-muted/40"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-foreground">
+                                  {opt.title}
+                                </span>
+                                <span className="font-mono text-xs tabular-nums text-primary">
+                                  ~{formatDuration(modeEta)}
+                                </span>
+                              </div>
+                              <p className="mt-1 text-[11px] text-muted-foreground">
+                                {opt.desc}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
 
                     {startError ? (

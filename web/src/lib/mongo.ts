@@ -28,6 +28,8 @@ export interface JobMetrics {
   exactMatch: boolean;
 }
 
+export type TypingMode = "micro" | "per_letter";
+
 export type JobStatus =
   | "generating"
   | "ready"
@@ -46,6 +48,7 @@ export interface JobDoc {
   toDocId: string;
   toDocTitle: string;
   sourceText: string;
+  typingMode?: TypingMode;
   status: JobStatus;
   eventsV2?: string;
   metrics?: JobMetrics;

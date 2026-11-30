@@ -334,26 +334,51 @@ export function estimateOpDurationMs(
 }
 
 /**
- * Estimate total realistic real-time typing duration (seconds) for an entire Codec v2 stream.
+ * Estimate total realistic real-time typing duration (seconds) for an entire Codec v2 stream,
+ * accounting for Google Docs' 60 writes/min REST quota under either:
+ *   - "micro": 2-5 char micro-bursts (~3.3 chars/req) + separate flush for every DEL
+ *   - "per_letter": 1 char/req + 1-2 chars per DEL, paced at ~52 writes/min rolling average
  */
-export function estimateStreamDurationSec(eventsV2: string): {
+export function estimateStreamDurationSec(
+  eventsV2: string,
+  mode: "micro" | "per_letter" = "micro"
+): {
   totalDurationSec: number;
   totalOps: number;
   totalCharsTyped: number;
+  estimatedWrites: number;
 } {
   const ops = parseV2(eventsV2);
-  let totalMs = 0;
+  let naturalMs = 0;
   let totalCharsTyped = 0;
+  let estimatedWrites = 0;
+
   for (const op of ops) {
-    totalMs += estimateOpDurationMs(op);
+    naturalMs += estimateOpDurationMs(op);
     if (op.op === "TEXT") {
-      totalCharsTyped += Array.from(op.arg).length;
+      const len = Array.from(op.arg).length;
+      totalCharsTyped += len;
+      estimatedWrites +=
+        mode === "per_letter" ? len : Math.max(1, Math.ceil(len / 3.4));
+    } else if (op.op === "DEL" || op.op === "FDEL") {
+      const d = Number.parseInt(op.arg, 10) || 1;
+      estimatedWrites +=
+        mode === "per_letter"
+          ? Math.max(1, Math.ceil(d / 1.5))
+          : Math.max(1, Math.ceil(d / 4));
+    } else if (op.op === "SEL") {
+      estimatedWrites += 1;
     }
   }
+
+  // Rolling token bucket sustains ~50 writes/min safely below Google's 60 writes/min limit
+  const quotaFloorMs = (estimatedWrites / 50) * 60_000;
+  const totalMs = Math.max(naturalMs, quotaFloorMs);
   return {
     totalDurationSec: Math.max(5, Math.round(totalMs / 1000)),
     totalOps: ops.length,
     totalCharsTyped,
+    estimatedWrites,
   };
 }
 

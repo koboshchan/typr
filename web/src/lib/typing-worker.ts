@@ -1,5 +1,5 @@
 import { ObjectId } from "mongodb";
-import { getCollections } from "@/lib/mongo";
+import { getCollections, type TypingMode } from "@/lib/mongo";
 import {
   EditorState,
   estimateOpDurationMs,
@@ -32,18 +32,72 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
 }
 
+async function cancellableSleep(
+  ms: number,
+  handle: ActiveJobHandle
+): Promise<void> {
+  let left = Math.max(0, ms);
+  while (left > 0 && !handle.cancelled) {
+    const chunk = Math.min(300, left);
+    await sleep(chunk);
+    left -= chunk;
+  }
+}
+
 /**
- * Flush queued Google Docs batchUpdate requests with automatic fresh-token lookup
- * and resilient 401/429 handling so multi-hour essays survive Apps Script 30-min token rotation.
+ * Rolling token-bucket rate limiter staying safely under Google Docs API's documented
+ * 60 writes/minute/user quota (~50 writes/min sustained, burst capacity 7 rapid calls
+ * so short words and typos animate at natural 140-260ms cadence).
  */
-async function flushWithFreshToken(
+class DocsQuotaBucket {
+  private tokens: number;
+  private lastRefillMs: number;
+  private readonly capacity: number;
+  private readonly refillPerMs: number;
+
+  constructor(writesPerMinute = 50, burstCapacity = 7) {
+    this.capacity = burstCapacity;
+    this.tokens = burstCapacity;
+    this.refillPerMs = writesPerMinute / 60_000;
+    this.lastRefillMs = Date.now();
+  }
+
+  private refill() {
+    const now = Date.now();
+    const dt = Math.max(0, now - this.lastRefillMs);
+    this.tokens = Math.min(this.capacity, this.tokens + dt * this.refillPerMs);
+    this.lastRefillMs = now;
+  }
+
+  async acquire(handle: ActiveJobHandle): Promise<void> {
+    while (!handle.cancelled) {
+      this.refill();
+      if (this.tokens >= 1) {
+        this.tokens -= 1;
+        return;
+      }
+      const needMs = Math.ceil((1 - this.tokens) / this.refillPerMs) + 40;
+      await cancellableSleep(needMs, handle);
+    }
+  }
+}
+
+/**
+ * Send one Google Docs batchUpdate with fresh-token lookup from MongoDB and automatic
+ * 401 (wait for 30-min Apps Script refresh) + 429 (exponential backoff) handling.
+ */
+async function sendWithFreshToken(
   jobId: ObjectId,
   clerkUserId: string,
   docId: string,
   requests: DocsBatchRequest[],
-  handle: ActiveJobHandle
+  handle: ActiveJobHandle,
+  bucket: DocsQuotaBucket
 ): Promise<void> {
-  if (requests.length === 0) return;
+  if (requests.length === 0 || handle.cancelled) return;
+
+  await bucket.acquire(handle);
+  if (handle.cancelled) return;
 
   const { googleTokens, jobs } = await getCollections();
   let rateLimitAttempts = 0;
@@ -58,12 +112,7 @@ async function flushWithFreshToken(
         waitingForRefreshSince = Date.now();
         await jobs.updateOne(
           { _id: jobId },
-          {
-            $set: {
-              "progress.waitingForToken": true,
-              updatedAt: new Date(),
-            },
-          }
+          { $set: { "progress.waitingForToken": true, updatedAt: new Date() } }
         );
       }
       if (Date.now() - waitingForRefreshSince > 35 * 60 * 1000) {
@@ -71,7 +120,7 @@ async function flushWithFreshToken(
           "No Google OAuth token received for over 35 minutes. Check your Apps Script trigger."
         );
       }
-      await sleep(10_000);
+      await cancellableSleep(10_000, handle);
       continue;
     }
 
@@ -80,12 +129,7 @@ async function flushWithFreshToken(
       if (waitingForRefreshSince !== null) {
         await jobs.updateOne(
           { _id: jobId },
-          {
-            $set: {
-              "progress.waitingForToken": false,
-              updatedAt: new Date(),
-            },
-          }
+          { $set: { "progress.waitingForToken": false, updatedAt: new Date() } }
         );
       }
       return;
@@ -93,27 +137,24 @@ async function flushWithFreshToken(
       if (err instanceof GoogleDocsError && err.code === "RATE_LIMITED") {
         rateLimitAttempts += 1;
         if (rateLimitAttempts > 8) throw err;
-        await sleep(Math.min(20_000, 1500 * 2 ** (rateLimitAttempts - 1)));
+        await cancellableSleep(
+          Math.min(25_000, 2000 * 2 ** (rateLimitAttempts - 1)),
+          handle
+        );
         continue;
       }
       if (err instanceof GoogleDocsError && err.code === "UNAUTHORIZED") {
-        // Token just expired — wait for Apps Script 30-min trigger (or manual push) to send a new one
         if (waitingForRefreshSince === null) {
           waitingForRefreshSince = Date.now();
           await jobs.updateOne(
             { _id: jobId },
-            {
-              $set: {
-                "progress.waitingForToken": true,
-                updatedAt: new Date(),
-              },
-            }
+            { $set: { "progress.waitingForToken": true, updatedAt: new Date() } }
           );
         }
         if (Date.now() - waitingForRefreshSince > 35 * 60 * 1000) {
           throw err;
         }
-        await sleep(15_000);
+        await cancellableSleep(15_000, handle);
         continue;
       }
       throw err;
@@ -122,9 +163,40 @@ async function flushWithFreshToken(
 }
 
 /**
- * Expand a Codec v2 stream into micro-batched steps that stay safely under Google Docs API's
- * 60 writes/minute/user quota (~30-38 requests/min) while preserving authentic real-time pacing,
- * pauses, typos, backspaces, and mid-doc revisions in Google Docs Version History.
+ * Split a TEXT string into natural micro-chunks:
+ *   - per_letter: 1 single Unicode codepoint per chunk
+ *   - micro: 2-5 codepoints per chunk (preferring short word/space seams, never 16-char dumps)
+ */
+function splitTextForMode(text: string, mode: TypingMode): string[] {
+  const chars = Array.from(text);
+  if (mode === "per_letter") {
+    return chars;
+  }
+  const chunks: string[] = [];
+  let i = 0;
+  while (i < chars.length) {
+    // Deterministic-feel jitter between 2 and 5 chars (average ~3.3 chars)
+    const targetSize = 2 + Math.floor(Math.random() * 4);
+    let end = Math.min(chars.length, i + targetSize);
+    // Prefer ending right after a space or punctuation if within window
+    for (let j = i + 1; j < end; j++) {
+      if (chars[j] === " " || chars[j] === "\n" || chars[j] === "." || chars[j] === ",") {
+        end = j + 1;
+        break;
+      }
+    }
+    chunks.push(chars.slice(i, end).join(""));
+    i = end;
+  }
+  return chunks;
+}
+
+/**
+ * Execute a job against the official Google Docs REST API (`:batchUpdate`), guaranteeing:
+ *   1. Typos and revisions are NEVER collapsed atomically into a single batchUpdate:
+ *      every DEL / FDEL / SEL runs in its own separate batchUpdate AFTER a natural reaction pause.
+ *   2. Either true per-letter (1 char/call) or natural micro-bursts (2-5 chars/call), paced by
+ *      a rolling ~50 writes/min token bucket safely inside Google's 60 writes/min quota.
  */
 async function runTypingJob(
   jobId: ObjectId,
@@ -134,17 +206,32 @@ async function runTypingJob(
   const job = await jobs.findOne({ _id: jobId });
   if (!job || !job.eventsV2) return;
 
+  const mode: TypingMode = job.typingMode === "per_letter" ? "per_letter" : "micro";
   const ops: V2Op[] = parseV2(job.eventsV2);
   const startOpIdx = Math.max(0, job.progress?.currentOpIndex ?? 0);
 
-  // Precompute remaining wall-clock duration from every op index
-  const opDurations = ops.map((op) => estimateOpDurationMs(op));
+  // Precompute mode-aware remaining duration from every op index
+  const opEstMs = ops.map((op) => {
+    const natural = estimateOpDurationMs(op);
+    let writes = 0;
+    if (op.op === "TEXT") {
+      const n = Array.from(op.arg).length;
+      writes = mode === "per_letter" ? n : Math.max(1, Math.ceil(n / 3.4));
+    } else if (op.op === "DEL" || op.op === "FDEL") {
+      const d = Number.parseInt(op.arg, 10) || 1;
+      writes = mode === "per_letter" ? Math.max(1, Math.ceil(d / 1.5)) : Math.max(1, Math.ceil(d / 4));
+    } else if (op.op === "SEL") {
+      writes = 1;
+    }
+    return Math.max(natural, (writes / 50) * 60_000);
+  });
+
   const suffixMs = new Array<number>(ops.length + 1).fill(0);
   for (let i = ops.length - 1; i >= 0; i--) {
-    suffixMs[i] = suffixMs[i + 1] + opDurations[i];
+    suffixMs[i] = suffixMs[i + 1] + opEstMs[i];
   }
 
-  // Rebuild shadow EditorState up to startOpIdx (supports clean resume if needed)
+  // Rebuild shadow EditorState up to startOpIdx
   const state = new EditorState();
   let charsTyped = 0;
   for (let i = 0; i < startOpIdx && i < ops.length; i++) {
@@ -161,6 +248,7 @@ async function runTypingJob(
     {
       $set: {
         status: "typing",
+        typingMode: mode,
         error: undefined,
         "eta.startedAt": startedAt,
         "eta.remainingSec": totalRemSec,
@@ -172,43 +260,13 @@ async function runTypingJob(
     }
   );
 
-  // Google Docs allows 60 writes/min -> keep >= 1.55s between batchUpdate calls (~38/min max)
-  const MIN_FLUSH_INTERVAL_MS = 1550;
-  let pendingRequests: DocsBatchRequest[] = [];
-  let pendingDelayMs = 0;
-  let lastFlushWallTs = Date.now();
+  const bucket = new DocsQuotaBucket(50, 7);
+  let lastDbSyncMs = Date.now();
 
-  const flushBatch = async (nextOpIndex: number) => {
-    if (handle.cancelled) return;
-
-    // Wait the human-paced duration accumulated for this burst before committing to Google Docs
-    const elapsedSinceFlush = Date.now() - lastFlushWallTs;
-    const targetWait = Math.max(pendingDelayMs, pendingRequests.length > 0 ? MIN_FLUSH_INTERVAL_MS : 0);
-    const sleepMs = targetWait - elapsedSinceFlush;
-    if (sleepMs > 0) {
-      // Sleep in 500ms slices so Cancel responds immediately
-      let left = sleepMs;
-      while (left > 0 && !handle.cancelled) {
-        const chunk = Math.min(500, left);
-        await sleep(chunk);
-        left -= chunk;
-      }
-    }
-    if (handle.cancelled) return;
-
-    if (pendingRequests.length > 0) {
-      await flushWithFreshToken(
-        jobId,
-        job.clerkUserId,
-        job.toDocId,
-        pendingRequests,
-        handle
-      );
-      pendingRequests = [];
-    }
-    pendingDelayMs = 0;
-    lastFlushWallTs = Date.now();
-
+  const syncProgress = async (nextOpIndex: number, force = false) => {
+    const now = Date.now();
+    if (!force && now - lastDbSyncMs < 1500) return;
+    lastDbSyncMs = now;
     const remMs = suffixMs[nextOpIndex] ?? 0;
     await jobs.updateOne(
       { _id: jobId },
@@ -218,7 +276,7 @@ async function runTypingJob(
           "progress.charsTyped": charsTyped,
           "progress.lastSyncedAt": new Date(),
           "eta.remainingSec": Math.max(0, Math.round(remMs / 1000)),
-          "eta.estimatedFinishAt": new Date(Date.now() + remMs),
+          "eta.estimatedFinishAt": new Date(now + remMs),
           updatedAt: new Date(),
         },
       }
@@ -228,72 +286,125 @@ async function runTypingJob(
   try {
     for (let i = startOpIdx; i < ops.length; i++) {
       if (handle.cancelled) break;
-
       const op = ops[i];
-      const durMs = opDurations[i];
 
-      // Split long TEXT ops into natural ~12-18 char chunks so long bursts stream progressively into Google Docs
-      if (op.op === "TEXT" && Array.from(op.arg).length > 18) {
-        const cpChars = Array.from(op.arg);
-        const chunkSize = 16;
-        for (let off = 0; off < cpChars.length; off += chunkSize) {
+      if (op.op === "TEXT") {
+        const chunks = splitTextForMode(op.arg, mode);
+        for (const chunk of chunks) {
           if (handle.cancelled) break;
-          const sliceStr = cpChars.slice(off, off + chunkSize).join("");
-          const res = state.apply({ op: "TEXT", arg: sliceStr });
-          charsTyped += cpChars.slice(off, off + chunkSize).length;
+          const nChars = Array.from(chunk).length;
+          // Natural human finger cadence before emitting this letter / syllable chunk
+          const cadenceMs =
+            mode === "per_letter"
+              ? 135 + Math.floor(Math.random() * 115)
+              : nChars * (75 + Math.floor(Math.random() * 35));
+          await cancellableSleep(cadenceMs, handle);
+          if (handle.cancelled) break;
+
+          const res = state.apply({ op: "TEXT", arg: chunk });
+          charsTyped += nChars;
           if (res.kind === "insert" && res.insertedText && res.utf16Start !== undefined) {
-            pendingRequests.push({
-              insertText: {
-                location: { index: res.utf16Start + 1 },
-                text: res.insertedText,
-              },
-            });
+            await sendWithFreshToken(
+              jobId,
+              job.clerkUserId,
+              job.toDocId,
+              [
+                {
+                  insertText: {
+                    location: { index: res.utf16Start + 1 },
+                    text: res.insertedText,
+                  },
+                },
+              ],
+              handle,
+              bucket
+            );
           }
-          pendingDelayMs += Math.round((sliceStr.length / cpChars.length) * durMs);
-          if (pendingDelayMs >= MIN_FLUSH_INTERVAL_MS) {
-            await flushBatch(i);
+          await syncProgress(i);
+        }
+        await syncProgress(i + 1);
+      } else if (op.op === "DEL") {
+        // Pause realistically to notice the typo/phrase BEFORE backspacing in separate batchUpdates
+        const totalDel = Number.parseInt(op.arg, 10) || 1;
+        await cancellableSleep(260 + Math.floor(Math.random() * 220), handle);
+        let remaining = totalDel;
+        const maxStep = mode === "per_letter" ? 2 : 4;
+        while (remaining > 0 && !handle.cancelled) {
+          const step = Math.min(remaining, maxStep);
+          const res = state.apply({ op: "DEL", arg: String(step) });
+          remaining -= step;
+          if (
+            res.kind === "delete" &&
+            res.utf16Start !== undefined &&
+            res.utf16End !== undefined &&
+            res.utf16End > res.utf16Start
+          ) {
+            await sendWithFreshToken(
+              jobId,
+              job.clerkUserId,
+              job.toDocId,
+              [
+                {
+                  deleteContentRange: {
+                    range: {
+                      startIndex: res.utf16Start + 1,
+                      endIndex: res.utf16End + 1,
+                    },
+                  },
+                },
+              ],
+              handle,
+              bucket
+            );
+          }
+          if (remaining > 0) {
+            await cancellableSleep(110 + Math.floor(Math.random() * 90), handle);
           }
         }
-        continue;
-      }
-
-      const res = state.apply(op);
-      if (op.op === "TEXT") {
-        charsTyped += Array.from(op.arg).length;
-      }
-      pendingDelayMs += durMs;
-
-      if (res.kind === "insert" && res.insertedText && res.utf16Start !== undefined) {
-        pendingRequests.push({
-          insertText: {
-            location: { index: res.utf16Start + 1 },
-            text: res.insertedText,
-          },
-        });
-      } else if (
-        res.kind === "delete" &&
-        res.utf16Start !== undefined &&
-        res.utf16End !== undefined &&
-        res.utf16End > res.utf16Start
-      ) {
-        pendingRequests.push({
-          deleteContentRange: {
-            range: {
-              startIndex: res.utf16Start + 1,
-              endIndex: res.utf16End + 1,
-            },
-          },
-        });
-      }
-
-      // Flush on meaningful pauses (>= 1s), deletions, or once our burst window reaches ~1.6s
-      const shouldFlush =
-        (res.kind === "wait" && (res.waitMs ?? 0) >= 1000 && pendingRequests.length > 0) ||
-        pendingDelayMs >= MIN_FLUSH_INTERVAL_MS ||
-        pendingRequests.length >= 8;
-
-      if (shouldFlush) {
-        await flushBatch(i + 1);
+        await cancellableSleep(150 + Math.floor(Math.random() * 120), handle);
+        await syncProgress(i + 1);
+      } else if (op.op === "FDEL" || op.op === "SEL") {
+        await cancellableSleep(260 + Math.floor(Math.random() * 200), handle);
+        const res = state.apply(op);
+        if (
+          res.kind === "delete" &&
+          res.utf16Start !== undefined &&
+          res.utf16End !== undefined &&
+          res.utf16End > res.utf16Start
+        ) {
+          await sendWithFreshToken(
+            jobId,
+            job.clerkUserId,
+            job.toDocId,
+            [
+              {
+                deleteContentRange: {
+                  range: {
+                    startIndex: res.utf16Start + 1,
+                    endIndex: res.utf16End + 1,
+                  },
+                },
+              },
+            ],
+            handle,
+            bucket
+          );
+        }
+        await cancellableSleep(160 + Math.floor(Math.random() * 120), handle);
+        await syncProgress(i + 1);
+      } else {
+        // Wait or cursor navigation op
+        const res = state.apply(op);
+        const waitMs =
+          res.kind === "wait"
+            ? estimateOpDurationMs(op)
+            : res.kind === "move"
+              ? estimateOpDurationMs(op)
+              : 0;
+        if (waitMs > 0) {
+          await cancellableSleep(waitMs, handle);
+        }
+        await syncProgress(i + 1);
       }
     }
 
@@ -311,9 +422,7 @@ async function runTypingJob(
       return;
     }
 
-    // Final flush
-    await flushBatch(ops.length);
-
+    await syncProgress(ops.length, true);
     await jobs.updateOne(
       { _id: jobId },
       {
