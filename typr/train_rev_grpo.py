@@ -298,15 +298,25 @@ def train_rev_grpo(args: argparse.Namespace) -> None:
 
         smv_r = _axis_band("small_moves_per_1kc") if args.smv_weight > 0 else 0.0
         jmp_r = _axis_band("jumps_per_1kc") if args.jumps_weight > 0 else 0.0
-        # Extra linear penalty for severe small_moves excess (> 12/1kc) so RL pulls mean from 15.4 -> ~7 cleanly
-        smv_excess_pen = max(0.0, (feats["small_moves_per_1kc"] - 10.0) / 15.0) if args.smv_weight > 0 else 0.0
+        del_r = (
+            0.5 * (_axis_band("del_chars_per_100c") + _axis_band("typed_to_final_ratio"))
+            if args.del_weight > 0
+            else 0.0
+        )
+        # Extra linear penalty for small_moves excess above smv_thresh so RL pulls mean cleanly to human ~6.9
+        smv_excess_pen = (
+            max(0.0, (feats["small_moves_per_1kc"] - args.smv_thresh) / 12.0)
+            if args.smv_weight > 0
+            else 0.0
+        )
 
         # Direct multi-axis composite reward (fidelity is ALREADY 100.0% exact by construction!)
         reward = (
             0.55 * d_score
             + 0.45 * q_score
-            + args.smv_weight * (smv_r - 0.5 * smv_excess_pen)
+            + args.smv_weight * (smv_r - 0.6 * smv_excess_pen)
             + args.jumps_weight * jmp_r
+            + args.del_weight * del_r
         )
         return reward, d_score, q_score, feats
 
@@ -438,7 +448,9 @@ def main() -> None:
     p.add_argument("--skip-motor-in-grpo", action="store_true")
     p.add_argument("--macro-reward", action="store_true", help="Score rollouts in macro space against macro critic & quantile bands (15x faster!)")
     p.add_argument("--smv-weight", type=float, default=0.0, help="Targeted two-sided band + excess penalty weight on small_moves_per_1kc")
+    p.add_argument("--smv-thresh", type=float, default=10.0, help="Excess linear penalty threshold for small_moves_per_1kc")
     p.add_argument("--jumps-weight", type=float, default=0.0, help="Targeted two-sided band anchor weight on jumps_per_1kc")
+    p.add_argument("--del-weight", type=float, default=0.0, help="Targeted two-sided band weight on del_chars_per_100c + typed_to_final_ratio")
     p.add_argument("--device", default="auto")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
