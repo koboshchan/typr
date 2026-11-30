@@ -100,6 +100,32 @@ export default function RootLayout({
           </header>
 
           <main className="flex-1">{children}</main>
+
+          <footer className="border-t border-border/70 bg-card/50">
+            <div className="mx-auto flex max-w-5xl flex-col items-center justify-between gap-2 px-4 py-5 text-xs text-muted-foreground sm:flex-row sm:px-6">
+              <p>© 2026 koboshchan · Typr</p>
+              <nav aria-label="Legal" className="flex items-center gap-4">
+                <Link
+                  href="/privacy"
+                  className="transition-colors hover:text-foreground"
+                >
+                  Privacy Policy
+                </Link>
+                <Link
+                  href="/tos"
+                  className="transition-colors hover:text-foreground"
+                >
+                  Terms of Service
+                </Link>
+                <a
+                  href="mailto:lz@kjt.lol"
+                  className="transition-colors hover:text-foreground"
+                >
+                  lz@kjt.lol
+                </a>
+              </nav>
+            </div>
+          </footer>
         </ClerkProvider>
       </body>
     </html>
