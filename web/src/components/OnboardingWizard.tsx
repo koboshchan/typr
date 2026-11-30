@@ -44,7 +44,15 @@ interface OnboardingWizardProps {
 
 const APPS_SCRIPT_MANIFEST = `{
   "timeZone": "America/Vancouver",
-  "dependencies": {},
+  "dependencies": {
+    "enabledAdvancedServices": [
+      {
+        "userSymbol": "Docs",
+        "version": "v1",
+        "serviceId": "docs"
+      }
+    ]
+  },
   "exceptionLogging": "STACKDRIVER",
   "runtimeVersion": "V8",
   "oauthScopes": [

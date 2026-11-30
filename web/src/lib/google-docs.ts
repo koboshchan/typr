@@ -82,6 +82,13 @@ function classifyError(status: number, body: string): GoogleDocsError {
     );
   }
   if (status === 403) {
+    if (body.includes("SERVICE_DISABLED") || body.includes("docs.googleapis.com")) {
+      return new GoogleDocsError(
+        "Google Docs API is not enabled in your Apps Script project. Update appsscript.json (with enabledAdvancedServices for Docs v1) or click Services (+) → Google Docs API → Add in Apps Script, save, and run pushAccessToken once.",
+        403,
+        "FORBIDDEN"
+      );
+    }
     return new GoogleDocsError(
       "Google Docs denied access to this document. Check that your Google account can edit it and the Apps Script has the documents scope.",
       403,
