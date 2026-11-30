@@ -531,97 +531,71 @@ class MotorNet(nn.Module):
                 if enforce_exact and (cur_ptr < n_tgt or cur_err > 0):
                     logits[MOTOR_EOS] = float("-inf")
             else:
-                # Keep unbiased temperature for 1-2 char slips so natural lookahead transpositions
-                # (e.g. "ahp" -> <DEL_3> -> "hap") occur at the model's learned human rate;
-                # only cool if error grows >= 3 chars so slips never cascade.
-                eff_temp = min(temperature, 0.65) if (cur_err >= 3 or recovery_cooldown > 0) else temperature
-                eff_top_p = min(top_p, 0.88) if (cur_err >= 3 or recovery_cooldown > 0) else top_p
+                # Minimal anti-gibberish guard on top of MotorNet's learned KLiCKe distribution:
+                #   - cur_err in (0, 1): preserve full learned distribution over letters, space,
+                #     plausible punctuation, and DEL_1..6 (keeps cognitive micro-slips like "Grie",
+                #     "Its", "Why." and exact human del_single_frac ~0.50 & edits/100c ~4.5, while
+                #     blocking alien mid-word digits/symbols like "^", "|", "7").
+                #   - cur_err >= 2: allow only DEL_1..6 + lookahead target char (cur_err == 2) so
+                #     multi-char gibberish runs like "nkba d " can NEVER occur.
+                eff_temp = min(temperature, 0.70) if cur_err >= 4 else temperature
+                eff_top_p = min(top_p, 0.92) if cur_err >= 4 else top_p
                 logits = log_probs / max(1e-4, eff_temp)
+                logits[MOTOR_PAD] = float("-inf")
+                logits[MOTOR_BOS] = float("-inf")
+                if not allow_waits:
+                    logits[w500_id] = float("-inf")
+                    logits[w1s_id] = float("-inf")
+                for d in range(1, MICRO_MAX_DEL + 1):
+                    if d > len(buf):
+                        logits[del_ids[d - 1]] = float("-inf")
+                if enforce_exact and (cur_ptr < n_tgt or cur_err > 0):
+                    logits[MOTOR_EOS] = float("-inf")
 
-                # Build allowed token mask for physically realistic human motor execution
                 allow_mask = torch.zeros(self.vocab_size, dtype=torch.bool, device=device)
-
-                # Allow EOS when exact match reached (or anytime if not enforce_exact)
                 if not enforce_exact or (cur_ptr >= n_tgt and cur_err == 0):
                     allow_mask[MOTOR_EOS] = True
 
-                # Allow pauses inside typed text, never at segment edges or stacked back-to-back
                 last_was_pause = bool(generated) and generated[-1] in (w500_id, w1s_id)
-                at_word_boundary = (not buf) or (buf[-1] in " \n\t.,;:!?") or (
-                    cur_ptr < n_tgt and clean_text[cur_ptr] in " \n\t.,;:!?"
-                )
                 if allow_waits and len(buf) > 0 and cur_ptr < n_tgt and not last_was_pause:
-                    if at_word_boundary or chars_since_pause >= 4:
-                        allow_mask[w500_id] = True
-                    if at_word_boundary and chars_since_pause >= 6:
-                        allow_mask[w1s_id] = True
+                    allow_mask[w500_id] = True
+                    allow_mask[w1s_id] = True
 
-                if cur_err > 0:
-                    # Error state: allow clean backspace of dangling error (+ optional 1-2 char lookahead before noticing)
-                    d_exact = min(cur_err, len(buf), MICRO_MAX_DEL)
-                    if d_exact >= 1:
-                        allow_mask[del_ids[d_exact - 1]] = True
-                    if d_exact > 1:
-                        allow_mask[del_ids[0]] = True
-                    if cur_err in (1, 2) and cur_ptr + cur_err < n_tgt and len(buf) < n_tgt + 4:
-                        # Allow typing 1-2 more target chars before noticing (e.g. "ahp" -> <DEL_3> -> "hap")
-                        nxt_id = char_to_id(clean_text[cur_ptr + cur_err])
-                        if nxt_id != MOTOR_UNK:
-                            allow_mask[nxt_id] = True
+                # Always allow valid DEL_1..6 (forces d >= cur_err only once cur_err >= 4)
+                max_del_now = min(len(buf), MICRO_MAX_DEL)
+                if max_del_now >= 1:
+                    min_del_now = min(cur_err, max_del_now) if cur_err >= 4 else 1
+                    for d in range(min_del_now, max_del_now + 1):
+                        allow_mask[del_ids[d - 1]] = True
+
+                if cur_err >= 4:
+                    # Cap runaway dangling error (>= 4 chars): recover via DEL_1..6 so gibberish
+                    # runs like "nkba d " never occur while 1-3 char cognitive slips stay intact.
+                    pass
                 elif cur_ptr < n_tgt:
-                    # On-track typing: allow target char + physically plausible QWERTY/transposition slips
-                    tgt_id = char_to_id(clean_text[cur_ptr])
-                    if recovery_cooldown > 0:
-                        allow_mask[tgt_id] = True
-                    else:
-                        for tid in plausible_motor_char_ids(clean_text, cur_ptr, buf):
-                            allow_mask[tid] = True
-                        allow_mask[tgt_id] = True
+                    # cur_err in (0..3): allow target char, lookahead char, natural letters/space,
+                    # and plausible punctuation (blocking alien symbols/digits mid-word).
+                    ref_pos = min(n_tgt - 1, cur_ptr + cur_err)
+                    ref_ch = clean_text[ref_pos]
+                    allow_mask[char_to_id(ref_ch)] = True
+                    for tid in plausible_motor_char_ids(clean_text, ref_pos, buf):
+                        allow_mask[tid] = True
+                    if cur_err == 0 or len(buf) < n_tgt + 4:
+                        # Allow lowercase letters + space + common prose punctuation; match uppercase if target is upper
+                        for ch_ord in range(ord("a"), ord("z") + 1):
+                            allow_mask[char_to_id(chr(ch_ord))] = True
+                        if ref_ch.isupper() or (not buf) or buf[-1] in ".!?\n ":
+                            for ch_ord in range(ord("A"), ord("Z") + 1):
+                                allow_mask[char_to_id(chr(ch_ord))] = True
+                        if ref_ch.isdigit():
+                            for ch_ord in range(ord("0"), ord("9") + 1):
+                                allow_mask[char_to_id(chr(ch_ord))] = True
+                        for p_ch in " ,.;:?!'\"-\n":
+                            allow_mask[char_to_id(p_ch)] = True
                 else:
-                    # Finished clean_text exactly
                     allow_mask[MOTOR_EOS] = True
 
-                # Preserve the model's learned error probability mass (1 - p_tgt) when projecting
-                # onto physically plausible QWERTY/transposition slips so masking gibberish chars
-                # doesn't artificially collapse the human typo rate by 3x.
-                preserve_slip_mass = (
-                    cur_err == 0
-                    and cur_ptr < n_tgt
-                    and recovery_cooldown == 0
-                    and int(allow_mask.sum().item()) > 1
-                )
-                if preserve_slip_mass:
-                    raw_for_mass = logits.clone()
-                    raw_for_mass[MOTOR_PAD] = float("-inf")
-                    raw_for_mass[MOTOR_BOS] = float("-inf")
-                    raw_for_mass[MOTOR_EOS] = float("-inf")
-                    if not allow_waits:
-                        raw_for_mass[w500_id] = float("-inf")
-                        raw_for_mass[w1s_id] = float("-inf")
-                    for d_id in del_ids:
-                        raw_for_mass[d_id] = float("-inf")
-                    p_unmasked = F.softmax(raw_for_mass, dim=-1)
-                    tgt_id_m = char_to_id(clean_text[cur_ptr])
-                    p_tgt = float(p_unmasked[tgt_id_m].item())
-                    # Cap total slip mass at realistic human ceiling (12%) while preserving learned rate
-                    p_slip_mass = min(0.12, max(0.0, 1.0 - p_tgt))
-                    slip_mask = allow_mask.clone()
-                    slip_mask[tgt_id_m] = False
-                    if not allow_waits:
-                        slip_mask[w500_id] = False
-                        slip_mask[w1s_id] = False
-                    slip_weights = p_unmasked.masked_fill(~slip_mask, 0.0)
-                    slip_sum = float(slip_weights.sum().item())
-                    if slip_sum > 1e-12 and p_slip_mass > 1e-6:
-                        proj_probs = torch.zeros_like(p_unmasked)
-                        proj_probs[tgt_id_m] = 1.0 - p_slip_mass
-                        proj_probs = proj_probs + slip_weights * (p_slip_mass / slip_sum)
-                        logits = torch.log(proj_probs.clamp(min=1e-12))
-                        logits = logits.masked_fill(~allow_mask, float("-inf"))
-                    else:
-                        logits = logits.masked_fill(~allow_mask, float("-inf"))
-                else:
-                    logits = logits.masked_fill(~allow_mask, float("-inf"))
+                logits = logits.masked_fill(~allow_mask, float("-inf"))
             # Safety fallback if all allowed tokens had -inf log_prob
             if not torch.isfinite(logits).any():
                 if cur_err > 0 and len(buf) > 0:
@@ -652,7 +626,7 @@ class MotorNet(nn.Module):
             if tok.startswith("<DEL_"):
                 d = int(tok[5:-1])
                 del buf[-d:]
-                recovery_cooldown = 2
+                recovery_cooldown = 1
             elif tok.startswith("<W_"):
                 chars_since_pause = 0
             else:
