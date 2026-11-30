@@ -1,0 +1,79 @@
+services:
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      target: runner
+      args:
+        NEXT_PUBLIC_APP_URL: ${PUBLIC_URL:-https://typr.kjt.lol}
+        NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY}
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      PUBLIC_URL: ${PUBLIC_URL:-https://typr.kjt.lol}
+      NEXT_PUBLIC_APP_URL: ${PUBLIC_URL:-https://typr.kjt.lol}
+      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY}
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY}
+      MONGODB_URI: mongodb://mongo:27017/typr
+      ML_SERVER_URL: http://typr-ml:8000
+    depends_on:
+      mongo:
+        condition: service_healthy
+      typr-ml:
+        condition: service_healthy
+    networks:
+      - typr-internal
+
+  # MongoDB: internal Docker DNS only (mongo:27017), no auth, no host ports
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - typr-internal
+
+  # Python ML Server: internal Docker DNS only (http://typr-ml:8000), no host ports.
+  # Auto-pulls the 6 checkpoints from Hugging Face (koboshchan/typr) on first request.
+  # Auto-selects CUDA when GPU is attached (see docker-compose.gpu.yml), falls back to CPU.
+  # Releases all RAM & VRAM after 5 minutes (300s) of inactivity without stopping the container.
+  typr-ml:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ml
+      target: runner
+    restart: unless-stopped
+    environment:
+      TYPR_HF_REPO: ${TYPR_HF_REPO:-koboshchan/typr}
+      HF_TOKEN: ${HF_TOKEN:-}
+      TYPR_DEVICE: ${TYPR_DEVICE:-auto}
+      IDLE_TIMEOUT_SEC: ${IDLE_TIMEOUT_SEC:-300}
+      TYPR_OLD_TEXT_QUANT: ${TYPR_OLD_TEXT_QUANT:-none}
+      HF_HOME: /cache/huggingface
+    volumes:
+      - hf_cache:/cache/huggingface
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+      interval: 20s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    networks:
+      - typr-internal
+
+networks:
+  typr-internal:
+    driver: bridge
+
+volumes:
+  mongo_data:
+  hf_cache:

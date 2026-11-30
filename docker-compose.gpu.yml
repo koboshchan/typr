@@ -1,0 +1,11 @@
+# Enable NVIDIA CUDA GPU passthrough for typr-ml:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+services:
+  typr-ml:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

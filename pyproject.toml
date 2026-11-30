@@ -1,20 +1,49 @@
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "typr"
 version = "0.1.0"
-description = "Research model for synthetic keystroke event streams conditioned on final text"
-requires-python = ">=3.10"
+description = "Human-like writing process prediction from final text using KLiCKe events"
+requires-python = ">=3.10,<3.14"
 dependencies = [
-  "torch>=2.6,<3", "transformers>=4.57,<5", "accelerate>=1.2,<2",
-  "pyarrow>=18", "rapidfuzz>=3.10", "huggingface-hub>=0.34,<1"
+    "pyarrow>=17.0.0",
+    "tokenizers>=0.20.0",
+    "numpy>=1.26.0",
+    "torch>=2.4.0",
+    "transformers>=4.49.0",
+    "peft>=0.14.0",
+    "safetensors>=0.4.5",
+    "huggingface-hub>=0.26.0",
+    "tqdm>=4.66.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+dev = [
+    "pytest>=8.0.0",
+]
+
 [project.scripts]
-typr = "typr.cli:main"
-[tool.pytest.ini_options]
-testpaths = ["tests"]
+typr-prepare = "typr.data:main"
+typr-train-motor = "typr.motor_net:main"
+typr-train-macro = "typr.train_macro:main"
+typr-train = "typr.train_sft:main"
+typr-train-disc = "typr.discriminator:main"
+typr-train-grpo = "typr.train_grpo:main"
+typr-generate = "typr.generate:main"
+typr-eval = "typr.eval:main"
+typr-replay = "typr.replay:main"
+typr-train-pause = "typr.pause_net:main"
+typr-train-old-text = "typr.old_text_lm:main"
+typr-train-old-text-llm = "typr.old_text_llm:main"
+typr-train-rev-pointer = "typr.rev_pointer:main"
+typr-train-rev-grpo = "typr.train_rev_grpo:main"
+typr-generate-v4 = "typr.generate_v4:main"
+typr-eval-v4 = "typr.eval_v4:main"
+typr-serve = "typr.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["typr"]

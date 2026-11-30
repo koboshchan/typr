@@ -1,0 +1,14 @@
+.git
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+web
+checkpoints
+prepared
+klicke-events
+demo
+notebooks
+.env
+.env.*
+!.env.example

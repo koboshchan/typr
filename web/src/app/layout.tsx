@@ -1,0 +1,107 @@
+import type { Metadata } from "next";
+import Link from "next/link";
+import { Suspense } from "react";
+import {
+  ClerkProvider,
+  Show,
+  SignInButton,
+  SignUpButton,
+  UserButton,
+} from "@clerk/nextjs";
+import { shadcn } from "@clerk/ui/themes";
+import { Geist, Geist_Mono } from "next/font/google";
+import { Button } from "@/components/ui/button";
+import "./globals.css";
+
+const geistSans = Geist({
+  variable: "--font-geist-sans",
+  subsets: ["latin"],
+});
+
+const geistMono = Geist_Mono({
+  variable: "--font-geist-mono",
+  subsets: ["latin"],
+});
+
+export const metadata: Metadata = {
+  title: "Typr — Human Writing Process Studio",
+  description:
+    "Generate authentic human typing histories and stream them naturally into Google Docs.",
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html
+      lang="en"
+      className={`${geistSans.variable} ${geistMono.variable} h-full`}
+    >
+      <body className="min-h-full flex flex-col">
+        <ClerkProvider appearance={{ theme: shadcn }}>
+          <header className="sticky top-0 z-30 border-b border-border/80 bg-card/85 backdrop-blur-md">
+            <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4 sm:px-6">
+              <div className="flex items-center gap-6">
+                <Link
+                  href="/"
+                  className="flex items-center gap-2 text-[15px] font-semibold tracking-tight text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="inline-flex size-6 items-center justify-center rounded-md bg-primary text-[12px] font-mono font-bold text-primary-foreground"
+                  >
+                    T
+                  </span>
+                  <span>Typr</span>
+                </Link>
+                <Suspense>
+                  <Show when="signed-in">
+                    <nav
+                      aria-label="Primary"
+                      className="flex items-center gap-1"
+                    >
+                      <Link
+                        href="/dashboard"
+                        className="rounded-md px-2.5 py-1.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                      >
+                        Studio
+                      </Link>
+                      <Link
+                        href="/onboarding"
+                        className="rounded-md px-2.5 py-1.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                      >
+                        Apps Script Setup
+                      </Link>
+                    </nav>
+                  </Show>
+                </Suspense>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <Suspense>
+                  <Show when="signed-out">
+                    <SignInButton mode="modal">
+                      <Button variant="ghost" size="sm">
+                        Sign In
+                      </Button>
+                    </SignInButton>
+                    <SignUpButton mode="modal">
+                      <Button size="sm">Get Started</Button>
+                    </SignUpButton>
+                  </Show>
+                  <Show when="signed-in">
+                    <UserButton />
+                  </Show>
+                </Suspense>
+              </div>
+            </div>
+          </header>
+
+          <main className="flex-1">{children}</main>
+        </ClerkProvider>
+      </body>
+    </html>
+  );
+}
