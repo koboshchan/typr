@@ -1,3 +1,5 @@
+import http from "node:http";
+import https from "node:https";
 import { auth } from "@clerk/nextjs/server";
 import { ObjectId } from "mongodb";
 import { NextResponse } from "next/server";
@@ -12,6 +14,50 @@ import { getCollections } from "@/lib/mongo";
 const ML_SERVER_URL = (
   process.env.ML_SERVER_URL || "http://typr-ml:8000"
 ).replace(/\/+$/, "");
+
+const ML_TIMEOUT_MS = 30 * 60 * 1000; // 30 min — bypasses Node/undici's 5-min headersTimeout
+
+function postJsonLongTimeout(
+  urlStr: string,
+  payload: unknown,
+  timeoutMs = ML_TIMEOUT_MS
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const url = new URL(urlStr);
+    const data = Buffer.from(JSON.stringify(payload), "utf8");
+    const transport = url.protocol === "https:" ? https : http;
+    const req = transport.request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port || (url.protocol === "https:" ? 443 : 80),
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": data.length,
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      }
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error(`ML server timed out after ${Math.round(timeoutMs / 1000)}s`));
+    });
+    req.on("error", reject);
+    req.write(data);
+    req.end();
+  });
+}
 
 interface MlGenerateResponse {
   events_v2: string;
@@ -31,26 +77,20 @@ async function runGenerationInBackground(
 ): Promise<void> {
   const { jobs } = await getCollections();
   try {
-    const res = await fetch(`${ML_SERVER_URL}/generate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        essay_text: essayText,
-        job_id: jobId.toHexString(),
-        persona_style: "typical",
-        best_of: bestOf,
-      }),
-      cache: "no-store",
+    const res = await postJsonLongTimeout(`${ML_SERVER_URL}/generate`, {
+      essay_text: essayText,
+      job_id: jobId.toHexString(),
+      persona_style: "typical",
+      best_of: bestOf,
     });
 
-    if (!res.ok) {
-      const detail = await res.text().catch(() => "");
+    if (res.status < 200 || res.status >= 300) {
       throw new Error(
-        `ML server returned ${res.status}: ${detail.slice(0, 300)}`
+        `ML server returned ${res.status}: ${res.body.slice(0, 300)}`
       );
     }
 
-    const ml = (await res.json()) as MlGenerateResponse;
+    const ml = JSON.parse(res.body) as MlGenerateResponse;
     const { totalDurationSec, totalOps, totalCharsTyped } =
       estimateStreamDurationSec(ml.events_v2);
 
