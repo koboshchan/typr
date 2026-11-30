@@ -581,12 +581,11 @@ class MotorNet(nn.Module):
                     for tid in plausible_motor_char_ids(clean_text, ref_pos, buf):
                         allow_mask[tid] = True
                     if cur_err == 0 or len(buf) < n_tgt + 4:
-                        # Allow lowercase letters + space + common prose punctuation; match uppercase if target is upper
+                        # Allow natural letters (including Shift-key slips like "THe") + space + prose punctuation
                         for ch_ord in range(ord("a"), ord("z") + 1):
                             allow_mask[char_to_id(chr(ch_ord))] = True
-                        if ref_ch.isupper() or (not buf) or buf[-1] in ".!?\n ":
-                            for ch_ord in range(ord("A"), ord("Z") + 1):
-                                allow_mask[char_to_id(chr(ch_ord))] = True
+                        for ch_ord in range(ord("A"), ord("Z") + 1):
+                            allow_mask[char_to_id(chr(ch_ord))] = True
                         if ref_ch.isdigit():
                             for ch_ord in range(ord("0"), ord("9") + 1):
                                 allow_mask[char_to_id(chr(ch_ord))] = True

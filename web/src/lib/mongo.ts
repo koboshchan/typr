@@ -28,12 +28,11 @@ export interface JobMetrics {
   exactMatch: boolean;
 }
 
-export type TypingMode = "micro" | "per_letter";
-
 export type JobStatus =
   | "generating"
   | "ready"
   | "typing"
+  | "paused"
   | "completed"
   | "failed"
   | "cancelled";
@@ -48,7 +47,6 @@ export interface JobDoc {
   toDocId: string;
   toDocTitle: string;
   sourceText: string;
-  typingMode?: TypingMode;
   status: JobStatus;
   eventsV2?: string;
   metrics?: JobMetrics;
@@ -60,6 +58,7 @@ export interface JobDoc {
   };
   progress: {
     currentOpIndex: number;
+    currentSubOffset?: number;
     totalOps: number;
     charsTyped: number;
     totalChars: number;

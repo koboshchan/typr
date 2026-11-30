@@ -1,5 +1,5 @@
 import { ObjectId } from "mongodb";
-import { getCollections, type TypingMode } from "@/lib/mongo";
+import { getCollections } from "@/lib/mongo";
 import {
   EditorState,
   estimateOpDurationMs,
@@ -14,6 +14,7 @@ import {
 
 interface ActiveJobHandle {
   cancelled: boolean;
+  stopReason: "none" | "paused" | "cancelled";
   promise: Promise<void>;
 }
 
@@ -93,11 +94,11 @@ async function sendWithFreshToken(
   requests: DocsBatchRequest[],
   handle: ActiveJobHandle,
   bucket: DocsQuotaBucket
-): Promise<void> {
-  if (requests.length === 0 || handle.cancelled) return;
+): Promise<boolean> {
+  if (requests.length === 0 || handle.cancelled) return false;
 
   await bucket.acquire(handle);
-  if (handle.cancelled) return;
+  if (handle.cancelled) return false;
 
   const { googleTokens, jobs } = await getCollections();
   let rateLimitAttempts = 0;
@@ -132,7 +133,7 @@ async function sendWithFreshToken(
           { $set: { "progress.waitingForToken": false, updatedAt: new Date() } }
         );
       }
-      return;
+      return true;
     } catch (err) {
       if (err instanceof GoogleDocsError && err.code === "RATE_LIMITED") {
         rateLimitAttempts += 1;
@@ -160,53 +161,50 @@ async function sendWithFreshToken(
       throw err;
     }
   }
+  return false;
 }
 
 /**
- * Execute a job against the official Google Docs REST API (`:batchUpdate`), supporting:
- *   - "micro" (default — Batched 1-Letter Ops):
- *       Every single letter in TEXT and every single backspace in DEL/FDEL is emitted as its own
- *       individual 1-character sub-request (`insertText` len=1 / `deleteContentRange` len=1) inside
- *       `:batchUpdate`. Sub-requests are packed into bursts (flushed on every pause/jump or every
- *       ~18-24 sub-ops after sleeping realistic keystroke time) so Google Docs records 1-letter
- *       granularity for every edit and typo while staying far below the 60 writes/min quota.
- *   - "per_letter" (Live 1-Letter / Request):
- *       Sends each 1-character insert/delete as its own HTTP `:batchUpdate` call paced by the
- *       rolling 50 writes/min token bucket.
+ * Execute a job against the official Google Docs REST API (`:batchUpdate`) using Batched 1-Letter Ops:
+ *   Every single letter in TEXT and every single backspace in DEL/FDEL is emitted as its own
+ *   individual 1-character sub-request (`insertText` len=1 / `deleteContentRange` len=1) inside
+ *   `:batchUpdate`. Sub-requests are packed into natural bursts (flushed on every pause/jump or
+ *   every ~22 sub-ops after sleeping realistic keystroke time) so Google Docs records 1-letter
+ *   granularity for every edit and typo while keeping real human WPM safely under 60 writes/min.
  */
 async function runTypingJob(
   jobId: ObjectId,
-  handle: ActiveJobHandle
+  handle: ActiveJobHandle,
+  prevPromise?: Promise<void>
 ): Promise<void> {
+  if (prevPromise) {
+    await prevPromise.catch(() => undefined);
+  }
+  if (handle.cancelled) {
+    const active = getActiveJobs();
+    if (active.get(jobId.toHexString()) === handle) {
+      active.delete(jobId.toHexString());
+    }
+    return;
+  }
+
   const { jobs } = await getCollections();
   const job = await jobs.findOne({ _id: jobId });
   if (!job || !job.eventsV2) return;
 
-  const mode: TypingMode = job.typingMode === "per_letter" ? "per_letter" : "micro";
   const ops: V2Op[] = parseV2(job.eventsV2);
   const startOpIdx = Math.max(0, job.progress?.currentOpIndex ?? 0);
+  const startSubOffset = Math.max(0, job.progress?.currentSubOffset ?? 0);
 
-  // Precompute mode-aware remaining duration from every op index
+  // Precompute remaining duration from every op index
   const opEstMs = ops.map((op) => {
     const natural = estimateOpDurationMs(op);
-    if (mode === "micro") {
-      // Batched 1-letter ops run at natural human timing (rarely quota-bound)
-      let subOps = 0;
-      if (op.op === "TEXT") subOps = Array.from(op.arg).length;
-      else if (op.op === "DEL" || op.op === "FDEL") subOps = Number.parseInt(op.arg, 10) || 1;
-      else if (op.op === "SEL") subOps = 1;
-      const quotaMs = ((subOps / 20) / 50) * 60_000;
-      return Math.max(natural, quotaMs);
-    }
-    let writes = 0;
-    if (op.op === "TEXT") {
-      writes = Array.from(op.arg).length;
-    } else if (op.op === "DEL" || op.op === "FDEL") {
-      writes = Number.parseInt(op.arg, 10) || 1;
-    } else if (op.op === "SEL") {
-      writes = 1;
-    }
-    return Math.max(natural, (writes / 50) * 60_000);
+    let subOps = 0;
+    if (op.op === "TEXT") subOps = Array.from(op.arg).length;
+    else if (op.op === "DEL" || op.op === "FDEL") subOps = Number.parseInt(op.arg, 10) || 1;
+    else if (op.op === "SEL") subOps = 1;
+    const quotaMs = ((subOps / 22) / 50) * 60_000;
+    return Math.max(natural, quotaMs);
   });
 
   const suffixMs = new Array<number>(ops.length + 1).fill(0);
@@ -214,7 +212,7 @@ async function runTypingJob(
     suffixMs[i] = suffixMs[i + 1] + opEstMs[i];
   }
 
-  // Rebuild shadow EditorState up to startOpIdx
+  // Rebuild shadow EditorState up to (startOpIdx, startSubOffset) for 100% character-exact resume
   const state = new EditorState();
   let charsTyped = 0;
   for (let i = 0; i < startOpIdx && i < ops.length; i++) {
@@ -223,19 +221,41 @@ async function runTypingJob(
       charsTyped += Array.from(ops[i].arg).length;
     }
   }
+  if (startSubOffset > 0 && startOpIdx < ops.length) {
+    const partialOp = ops[startOpIdx];
+    if (partialOp.op === "TEXT") {
+      const partialChars = Array.from(partialOp.arg).slice(0, startSubOffset);
+      for (const ch of partialChars) {
+        state.apply({ op: "TEXT", arg: ch });
+        charsTyped += 1;
+      }
+    } else if (partialOp.op === "DEL" || partialOp.op === "FDEL") {
+      const nDel = Math.min(startSubOffset, Number.parseInt(partialOp.arg, 10) || 1);
+      for (let k = 0; k < nDel; k++) {
+        state.apply({ op: partialOp.op, arg: "1" });
+      }
+    }
+  }
+
+  // Track exact committed progress (only updated after Google Docs confirms the write!)
+  let committedOpIndex = startOpIdx;
+  let committedSubOffset = startSubOffset;
+  let committedCharsTyped = charsTyped;
 
   const startedAt = job.eta?.startedAt ?? new Date();
-  const totalRemSec = Math.round(suffixMs[startOpIdx] / 1000);
+  const totalRemSec = Math.round((suffixMs[startOpIdx] ?? 0) / 1000);
   await jobs.updateOne(
     { _id: jobId },
     {
       $set: {
         status: "typing",
-        typingMode: mode,
         error: undefined,
         "eta.startedAt": startedAt,
         "eta.remainingSec": totalRemSec,
-        "eta.estimatedFinishAt": new Date(Date.now() + suffixMs[startOpIdx]),
+        "eta.estimatedFinishAt": new Date(Date.now() + (suffixMs[startOpIdx] ?? 0)),
+        "progress.currentOpIndex": committedOpIndex,
+        "progress.currentSubOffset": committedSubOffset,
+        "progress.charsTyped": committedCharsTyped,
         "progress.totalOps": ops.length,
         "progress.waitingForToken": false,
         updatedAt: new Date(),
@@ -246,7 +266,13 @@ async function runTypingJob(
   const bucket = new DocsQuotaBucket(50, 7);
   let lastDbSyncMs = Date.now();
 
-  const syncProgress = async (nextOpIndex: number, force = false) => {
+  const syncProgress = async (
+    nextOpIndex: number,
+    nextSubOffset = 0,
+    force = false
+  ) => {
+    committedOpIndex = nextOpIndex;
+    committedSubOffset = nextSubOffset;
     const now = Date.now();
     if (!force && now - lastDbSyncMs < 1500) return;
     lastDbSyncMs = now;
@@ -255,8 +281,9 @@ async function runTypingJob(
       { _id: jobId },
       {
         $set: {
-          "progress.currentOpIndex": nextOpIndex,
-          "progress.charsTyped": charsTyped,
+          "progress.currentOpIndex": committedOpIndex,
+          "progress.currentSubOffset": committedSubOffset,
+          "progress.charsTyped": committedCharsTyped,
           "progress.lastSyncedAt": new Date(),
           "eta.remainingSec": Math.max(0, Math.round(remMs / 1000)),
           "eta.estimatedFinishAt": new Date(now + remMs),
@@ -266,9 +293,10 @@ async function runTypingJob(
     );
   };
 
-  // Pending 1-letter sub-requests buffer for "micro" (Batched 1-Letter Ops) mode
+  // Pending 1-letter sub-requests buffer
   let pendingReqs: DocsBatchRequest[] = [];
   let pendingKeystrokeMs = 0;
+  let pendingCharsDelta = 0;
 
   const flushPendingBatch = async (nextOpIndex: number, forceSync = false) => {
     if (pendingReqs.length === 0 || handle.cancelled) return;
@@ -278,8 +306,10 @@ async function runTypingJob(
     }
     if (handle.cancelled) return;
     const batch = pendingReqs;
+    const charsDelta = pendingCharsDelta;
     pendingReqs = [];
-    await sendWithFreshToken(
+    pendingCharsDelta = 0;
+    const sent = await sendWithFreshToken(
       jobId,
       job.clerkUserId,
       job.toDocId,
@@ -287,67 +317,49 @@ async function runTypingJob(
       handle,
       bucket
     );
-    await syncProgress(nextOpIndex, forceSync);
+    if (sent) {
+      committedCharsTyped += charsDelta;
+      await syncProgress(nextOpIndex, 0, forceSync);
+    }
   };
 
   try {
     for (let i = startOpIdx; i < ops.length; i++) {
       if (handle.cancelled) break;
       const op = ops[i];
+      const subStart = i === startOpIdx ? startSubOffset : 0;
 
-      if (mode === "micro") {
-        // Batched 1-Letter Ops: expand EVERY letter and EVERY backspace into its own
-        // 1-character Docs API sub-request, packed into natural pause/burst batches.
-        if (op.op === "TEXT") {
-          const chars = Array.from(op.arg);
-          for (const ch of chars) {
-            const res = state.apply({ op: "TEXT", arg: ch });
-            charsTyped += 1;
-            if (res.kind === "insert" && res.insertedText && res.utf16Start !== undefined) {
-              pendingReqs.push({
-                insertText: {
-                  location: { index: res.utf16Start + 1 },
-                  text: res.insertedText,
-                },
-              });
-              pendingKeystrokeMs +=
-                ch === "\n"
-                  ? 135
-                  : ch === " "
-                    ? 90 + Math.floor(Math.random() * 40)
-                    : 70 + Math.floor(Math.random() * 45);
-            }
+      // Expand EVERY letter and EVERY backspace into its own 1-character Docs API sub-request,
+      // packed into natural pause/burst batches.
+      if (op.op === "TEXT") {
+        const chars = Array.from(op.arg).slice(subStart);
+        for (const ch of chars) {
+          const res = state.apply({ op: "TEXT", arg: ch });
+          charsTyped += 1;
+          pendingCharsDelta += 1;
+          if (res.kind === "insert" && res.insertedText && res.utf16Start !== undefined) {
+            pendingReqs.push({
+              insertText: {
+                location: { index: res.utf16Start + 1 },
+                text: res.insertedText,
+              },
+            });
+            pendingKeystrokeMs +=
+              ch === "\n"
+                ? 135
+                : ch === " "
+                  ? 90 + Math.floor(Math.random() * 40)
+                  : 70 + Math.floor(Math.random() * 45);
           }
-          if (pendingReqs.length >= 22) {
-            await flushPendingBatch(i + 1);
-          }
-        } else if (op.op === "DEL" || op.op === "FDEL") {
-          const totalDel = Number.parseInt(op.arg, 10) || 1;
-          pendingKeystrokeMs += 180 + Math.floor(Math.random() * 140);
-          for (let k = 0; k < totalDel; k++) {
-            const res = state.apply({ op: op.op, arg: "1" });
-            if (
-              res.kind === "delete" &&
-              res.utf16Start !== undefined &&
-              res.utf16End !== undefined &&
-              res.utf16End > res.utf16Start
-            ) {
-              pendingReqs.push({
-                deleteContentRange: {
-                  range: {
-                    startIndex: res.utf16Start + 1,
-                    endIndex: res.utf16End + 1,
-                  },
-                },
-              });
-              pendingKeystrokeMs += 55 + Math.floor(Math.random() * 35);
-            }
-          }
-          if (pendingReqs.length >= 22) {
-            await flushPendingBatch(i + 1);
-          }
-        } else if (op.op === "SEL") {
-          const res = state.apply(op);
+        }
+        if (pendingReqs.length >= 22) {
+          await flushPendingBatch(i + 1);
+        }
+      } else if (op.op === "DEL" || op.op === "FDEL") {
+        const totalDel = Number.parseInt(op.arg, 10) || 1;
+        pendingKeystrokeMs += 180 + Math.floor(Math.random() * 140);
+        for (let k = subStart; k < totalDel; k++) {
+          const res = state.apply({ op: op.op, arg: "1" });
           if (
             res.kind === "delete" &&
             res.utf16Start !== undefined &&
@@ -362,96 +374,13 @@ async function runTypingJob(
                 },
               },
             });
-            pendingKeystrokeMs += 260 + Math.floor(Math.random() * 160);
-          }
-          if (pendingReqs.length >= 22) {
-            await flushPendingBatch(i + 1);
-          }
-        } else {
-          // Pause or cursor jump: flush the accumulated 1-letter batch FIRST so timestamps separate cleanly
-          await flushPendingBatch(i);
-          if (handle.cancelled) break;
-          const res = state.apply(op);
-          const waitMs =
-            res.kind === "wait" || res.kind === "move"
-              ? estimateOpDurationMs(op)
-              : 0;
-          if (waitMs > 0) {
-            await cancellableSleep(waitMs, handle);
-          }
-          await syncProgress(i + 1);
-        }
-        continue;
-      }
-
-      // "per_letter" mode: 1 separate HTTP :batchUpdate request per letter / backspace
-      if (op.op === "TEXT") {
-        const chars = Array.from(op.arg);
-        for (const ch of chars) {
-          if (handle.cancelled) break;
-          const cadenceMs = 135 + Math.floor(Math.random() * 115);
-          await cancellableSleep(cadenceMs, handle);
-          if (handle.cancelled) break;
-
-          const res = state.apply({ op: "TEXT", arg: ch });
-          charsTyped += 1;
-          if (res.kind === "insert" && res.insertedText && res.utf16Start !== undefined) {
-            await sendWithFreshToken(
-              jobId,
-              job.clerkUserId,
-              job.toDocId,
-              [
-                {
-                  insertText: {
-                    location: { index: res.utf16Start + 1 },
-                    text: res.insertedText,
-                  },
-                },
-              ],
-              handle,
-              bucket
-            );
-          }
-          await syncProgress(i);
-        }
-        await syncProgress(i + 1);
-      } else if (op.op === "DEL" || op.op === "FDEL") {
-        const totalDel = Number.parseInt(op.arg, 10) || 1;
-        await cancellableSleep(260 + Math.floor(Math.random() * 220), handle);
-        for (let k = 0; k < totalDel && !handle.cancelled; k++) {
-          const res = state.apply({ op: op.op, arg: "1" });
-          if (
-            res.kind === "delete" &&
-            res.utf16Start !== undefined &&
-            res.utf16End !== undefined &&
-            res.utf16End > res.utf16Start
-          ) {
-            await sendWithFreshToken(
-              jobId,
-              job.clerkUserId,
-              job.toDocId,
-              [
-                {
-                  deleteContentRange: {
-                    range: {
-                      startIndex: res.utf16Start + 1,
-                      endIndex: res.utf16End + 1,
-                    },
-                  },
-                },
-              ],
-              handle,
-              bucket
-            );
-          }
-          if (k + 1 < totalDel) {
-            await cancellableSleep(110 + Math.floor(Math.random() * 90), handle);
+            pendingKeystrokeMs += 55 + Math.floor(Math.random() * 35);
           }
         }
-        await cancellableSleep(150 + Math.floor(Math.random() * 120), handle);
-        await syncProgress(i + 1);
+        if (pendingReqs.length >= 22) {
+          await flushPendingBatch(i + 1);
+        }
       } else if (op.op === "SEL") {
-        await cancellableSleep(260 + Math.floor(Math.random() * 200), handle);
         const res = state.apply(op);
         if (
           res.kind === "delete" &&
@@ -459,27 +388,23 @@ async function runTypingJob(
           res.utf16End !== undefined &&
           res.utf16End > res.utf16Start
         ) {
-          await sendWithFreshToken(
-            jobId,
-            job.clerkUserId,
-            job.toDocId,
-            [
-              {
-                deleteContentRange: {
-                  range: {
-                    startIndex: res.utf16Start + 1,
-                    endIndex: res.utf16End + 1,
-                  },
-                },
+          pendingReqs.push({
+            deleteContentRange: {
+              range: {
+                startIndex: res.utf16Start + 1,
+                endIndex: res.utf16End + 1,
               },
-            ],
-            handle,
-            bucket
-          );
+            },
+          });
+          pendingKeystrokeMs += 260 + Math.floor(Math.random() * 160);
         }
-        await cancellableSleep(160 + Math.floor(Math.random() * 120), handle);
-        await syncProgress(i + 1);
+        if (pendingReqs.length >= 22) {
+          await flushPendingBatch(i + 1);
+        }
       } else {
+        // Pause or cursor jump: flush the accumulated 1-letter batch FIRST so timestamps separate cleanly
+        await flushPendingBatch(i);
+        if (handle.cancelled) break;
         const res = state.apply(op);
         const waitMs =
           res.kind === "wait" || res.kind === "move"
@@ -488,7 +413,9 @@ async function runTypingJob(
         if (waitMs > 0) {
           await cancellableSleep(waitMs, handle);
         }
-        await syncProgress(i + 1);
+        if (!handle.cancelled) {
+          await syncProgress(i + 1, 0);
+        }
       }
     }
 
@@ -497,27 +424,51 @@ async function runTypingJob(
     }
 
     if (handle.cancelled) {
-      await jobs.updateOne(
-        { _id: jobId },
-        {
-          $set: {
-            status: "cancelled",
-            "eta.remainingSec": 0,
-            updatedAt: new Date(),
-          },
-        }
-      );
+      if (handle.stopReason === "paused") {
+        const remMs = suffixMs[committedOpIndex] ?? 0;
+        await jobs.updateOne(
+          { _id: jobId },
+          {
+            $set: {
+              status: "paused",
+              "progress.currentOpIndex": committedOpIndex,
+              "progress.currentSubOffset": committedSubOffset,
+              "progress.charsTyped": committedCharsTyped,
+              "progress.lastSyncedAt": new Date(),
+              "progress.waitingForToken": false,
+              "eta.remainingSec": Math.max(0, Math.round(remMs / 1000)),
+              updatedAt: new Date(),
+            },
+          }
+        );
+      } else {
+        await jobs.updateOne(
+          { _id: jobId },
+          {
+            $set: {
+              status: "cancelled",
+              "progress.currentOpIndex": 0,
+              "progress.currentSubOffset": 0,
+              "progress.charsTyped": 0,
+              "progress.waitingForToken": false,
+              "eta.remainingSec": 0,
+              updatedAt: new Date(),
+            },
+          }
+        );
+      }
       return;
     }
 
-    await syncProgress(ops.length, true);
+    await syncProgress(ops.length, 0, true);
     await jobs.updateOne(
       { _id: jobId },
       {
         $set: {
           status: "completed",
           "progress.currentOpIndex": ops.length,
-          "progress.charsTyped": charsTyped,
+          "progress.currentSubOffset": 0,
+          "progress.charsTyped": committedCharsTyped,
           "progress.lastSyncedAt": new Date(),
           "progress.waitingForToken": false,
           "eta.remainingSec": 0,
@@ -540,29 +491,48 @@ async function runTypingJob(
       }
     );
   } finally {
-    getActiveJobs().delete(jobId.toHexString());
+    const active = getActiveJobs();
+    if (active.get(jobId.toHexString()) === handle) {
+      active.delete(jobId.toHexString());
+    }
   }
 }
 
 export function startBackgroundTyping(jobId: ObjectId): boolean {
   const key = jobId.toHexString();
   const active = getActiveJobs();
-  if (active.has(key)) {
+  const existing = active.get(key);
+  if (existing && !existing.cancelled) {
     return false;
   }
   const handle: ActiveJobHandle = {
     cancelled: false,
+    stopReason: "none",
     promise: Promise.resolve(),
   };
-  handle.promise = runTypingJob(jobId, handle);
+  handle.promise = runTypingJob(jobId, handle, existing?.promise);
   active.set(key, handle);
   return true;
 }
 
-export function cancelBackgroundTyping(jobIdHex: string): boolean {
+export function pauseBackgroundTyping(jobIdHex: string): boolean {
   const active = getActiveJobs();
   const handle = active.get(jobIdHex);
   if (!handle) return false;
+  handle.stopReason = "paused";
   handle.cancelled = true;
   return true;
+}
+
+export function stopBackgroundTyping(jobIdHex: string): boolean {
+  const active = getActiveJobs();
+  const handle = active.get(jobIdHex);
+  if (!handle) return false;
+  handle.stopReason = "cancelled";
+  handle.cancelled = true;
+  return true;
+}
+
+export function cancelBackgroundTyping(jobIdHex: string): boolean {
+  return stopBackgroundTyping(jobIdHex);
 }

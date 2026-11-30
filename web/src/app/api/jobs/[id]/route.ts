@@ -2,7 +2,7 @@ import { auth } from "@clerk/nextjs/server";
 import { ObjectId } from "mongodb";
 import { NextResponse } from "next/server";
 import { getCollections } from "@/lib/mongo";
-import { cancelBackgroundTyping } from "@/lib/typing-worker";
+import { stopBackgroundTyping } from "@/lib/typing-worker";
 
 const ML_SERVER_URL = (
   process.env.ML_SERVER_URL || "http://typr-ml:8000"
@@ -113,12 +113,16 @@ export async function DELETE(
   }
 
   if (job.status === "typing") {
-    cancelBackgroundTyping(id);
+    stopBackgroundTyping(id);
     await jobs.updateOne(
       { _id: job._id },
       {
         $set: {
           status: "cancelled",
+          "progress.currentOpIndex": 0,
+          "progress.currentSubOffset": 0,
+          "progress.charsTyped": 0,
+          "progress.waitingForToken": false,
           "eta.remainingSec": 0,
           updatedAt: new Date(),
         },

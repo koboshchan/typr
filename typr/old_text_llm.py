@@ -100,9 +100,10 @@ class OldTextLLM:
         input_ids = enc["input_ids"].to(self.device)
         prompt_len = input_ids.size(1)
 
-        # TypoMotorNet already handles 1-char local slips; for END_DELETE false starts
-        # encourage genuine word/phrase drafts (>=3 tokens) matching human del_len_p90 (~8-15 chars).
-        min_toks = 3 if (not is_mid_doc and not new_span) else 1
+        # TypoMotorNet already handles 1-char local slips; for pure deletions (both end-of-doc
+        # false starts and mid-doc phrase deletions where new_span is empty), encourage genuine
+        # word/phrase drafts (>=3 tokens) matching human del_len_p90 (~8-24 chars).
+        min_toks = 3 if (not new_span) else 1
         max_new_tokens = max(8, min(36, max_chars // 2 + 6))
         out = self.model.generate(
             input_ids=input_ids,

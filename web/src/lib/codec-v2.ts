@@ -334,16 +334,12 @@ export function estimateOpDurationMs(
 }
 
 /**
- * Estimate total realistic real-time typing duration (seconds) for an entire Codec v2 stream,
- * accounting for Google Docs' 60 writes/min REST quota under either:
- *   - "micro": Batched 1-letter ops (every char & backspace is an individual 1-char request
- *     inside :batchUpdate, flushed on every pause/jump or ~20 sub-ops -> real human WPM!)
- *   - "per_letter": 1 HTTP request per letter, paced at ~50 writes/min rolling average
+ * Estimate total realistic real-time typing duration (seconds) for an entire Codec v2 stream
+ * using Batched 1-Letter Ops (every char & backspace is an individual 1-char sub-request
+ * inside `:batchUpdate`, flushed on every pause/jump or ~22 sub-ops, safely under Google's
+ * 60 writes/min REST quota).
  */
-export function estimateStreamDurationSec(
-  eventsV2: string,
-  mode: "micro" | "per_letter" = "micro"
-): {
+export function estimateStreamDurationSec(eventsV2: string): {
   totalDurationSec: number;
   totalOps: number;
   totalCharsTyped: number;
@@ -360,39 +356,27 @@ export function estimateStreamDurationSec(
     if (op.op === "TEXT") {
       const len = Array.from(op.arg).length;
       totalCharsTyped += len;
-      if (mode === "per_letter") {
-        estimatedWrites += len;
-      } else {
-        pendingBatchSubOps += len;
-        if (pendingBatchSubOps >= 20) {
-          estimatedWrites += Math.ceil(pendingBatchSubOps / 20);
-          pendingBatchSubOps = 0;
-        }
+      pendingBatchSubOps += len;
+      if (pendingBatchSubOps >= 22) {
+        estimatedWrites += Math.ceil(pendingBatchSubOps / 22);
+        pendingBatchSubOps = 0;
       }
     } else if (op.op === "DEL" || op.op === "FDEL") {
       const d = Number.parseInt(op.arg, 10) || 1;
-      if (mode === "per_letter") {
-        estimatedWrites += d;
-      } else {
-        pendingBatchSubOps += d;
-        if (pendingBatchSubOps >= 20) {
-          estimatedWrites += Math.ceil(pendingBatchSubOps / 20);
-          pendingBatchSubOps = 0;
-        }
+      pendingBatchSubOps += d;
+      if (pendingBatchSubOps >= 22) {
+        estimatedWrites += Math.ceil(pendingBatchSubOps / 22);
+        pendingBatchSubOps = 0;
       }
     } else if (op.op === "SEL") {
-      if (mode === "per_letter") {
-        estimatedWrites += 1;
-      } else {
-        pendingBatchSubOps += 1;
-      }
-    } else if (mode === "micro" && pendingBatchSubOps > 0) {
+      pendingBatchSubOps += 1;
+    } else if (pendingBatchSubOps > 0) {
       // Pauses and cursor jumps flush the current batch of 1-letter ops
       estimatedWrites += 1;
       pendingBatchSubOps = 0;
     }
   }
-  if (mode === "micro" && pendingBatchSubOps > 0) {
+  if (pendingBatchSubOps > 0) {
     estimatedWrites += 1;
   }
 

@@ -12,3 +12,4 @@ klicke-events/
 .env.*.local
 web/node_modules/
 web/.next/
+.rea/

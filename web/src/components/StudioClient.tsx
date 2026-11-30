@@ -9,6 +9,7 @@ import {
   ExternalLink,
   FileText,
   Loader2,
+  Pause,
   Play,
   Sparkles,
   Square,
@@ -28,8 +29,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { HistoryPreview } from "@/components/HistoryPreview";
-import { estimateStreamDurationSec, formatDuration } from "@/lib/codec-v2";
-import type { JobMetrics, JobStatus, TypingMode } from "@/lib/mongo";
+import { formatDuration } from "@/lib/codec-v2";
+import type { JobMetrics, JobStatus } from "@/lib/mongo";
 
 interface GenProgress {
   phase: string;
@@ -84,6 +85,8 @@ function statusBadgeVariant(status: JobStatus) {
       return "success-light" as const;
     case "typing":
       return "info-light" as const;
+    case "paused":
+      return "warning-light" as const;
     case "ready":
       return "primary-light" as const;
     case "generating":
@@ -103,10 +106,12 @@ function statusLabel(status: JobStatus): string {
       return "Ready to preview";
     case "typing":
       return "Typing in background";
+    case "paused":
+      return "Paused";
     case "completed":
       return "Finished";
     case "cancelled":
-      return "Cancelled";
+      return "Stopped";
     case "failed":
       return "Failed";
   }
@@ -130,8 +135,9 @@ export function StudioClient({
   // Target doc prompt is only shown AFTER user clicks "Start Typr in Background" on a ready history
   const [showTargetPrompt, setShowTargetPrompt] = useState(false);
   const [toDocUrl, setToDocUrl] = useState("");
-  const [typingMode, setTypingMode] = useState<TypingMode>("micro");
   const [startingBg, setStartingBg] = useState(false);
+  const [typingActionBusy, setTypingActionBusy] = useState(false);
+  const [typingActionError, setTypingActionError] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [targetNotEmpty, setTargetNotEmpty] = useState(false);
 
@@ -189,6 +195,7 @@ export function StudioClient({
   function selectJob(jobId: string) {
     setShowTargetPrompt(false);
     setStartError(null);
+    setTypingActionError(null);
     setTargetNotEmpty(false);
     void fetchJobDetail(jobId).then((detail) => {
       if (detail) setToDocUrl(detail.toDocUrl || "");
@@ -249,7 +256,6 @@ export function StudioClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           toDocUrl,
-          typingMode,
           allowNonEmptyTarget,
         }),
       });
@@ -269,6 +275,57 @@ export function StudioClient({
       setStartError("Network error while starting background typing.");
     } finally {
       setStartingBg(false);
+    }
+  }
+
+  async function handlePauseTyping(jobId: string) {
+    setTypingActionError(null);
+    setTypingActionBusy(true);
+    try {
+      const res = await fetch(`/api/jobs/${jobId}/pause`, { method: "POST" });
+      if (res.ok) {
+        await fetchJobDetail(jobId);
+        await fetchJobList();
+      } else {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        setTypingActionError(data.error || "Could not pause typing.");
+      }
+    } finally {
+      setTypingActionBusy(false);
+    }
+  }
+
+  async function handleResumeTyping(jobId: string) {
+    setTypingActionError(null);
+    setTypingActionBusy(true);
+    try {
+      const res = await fetch(`/api/jobs/${jobId}/resume`, { method: "POST" });
+      if (res.ok) {
+        await fetchJobDetail(jobId);
+        await fetchJobList();
+      } else {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        setTypingActionError(data.error || "Could not resume typing.");
+      }
+    } finally {
+      setTypingActionBusy(false);
+    }
+  }
+
+  async function handleStopTyping(jobId: string) {
+    setTypingActionError(null);
+    setTypingActionBusy(true);
+    try {
+      const res = await fetch(`/api/jobs/${jobId}/stop`, { method: "POST" });
+      if (res.ok) {
+        await fetchJobDetail(jobId);
+        await fetchJobList();
+      } else {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        setTypingActionError(data.error || "Could not stop typing.");
+      }
+    } finally {
+      setTypingActionBusy(false);
     }
   }
 
@@ -502,22 +559,28 @@ export function StudioClient({
           ) : null}
 
           {/* Background Typing Progress & Live ETA */}
-          {activeJob.status === "typing" || activeJob.status === "completed" ? (
+          {activeJob.status === "typing" ||
+          activeJob.status === "paused" ||
+          activeJob.status === "completed" ? (
             <Card className="border-border/80 shadow-xs">
               <CardContent className="space-y-4 pt-6">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     {activeJob.status === "completed" ? (
                       <CheckCircle2 className="size-4 text-success" />
+                    ) : activeJob.status === "paused" ? (
+                      <Pause className="size-4 text-warning" />
                     ) : (
                       <Clock className="size-4 text-primary" />
                     )}
                     <span className="text-sm font-medium text-foreground">
                       {activeJob.status === "completed"
                         ? "Completed writing into Google Docs"
-                        : activeJob.progress.waitingForToken
-                          ? "Paused — waiting for Apps Script OAuth refresh…"
-                          : `ETA: ${formatDuration(activeJob.eta.remainingSec ?? 0)} remaining`}
+                        : activeJob.status === "paused"
+                          ? `Paused — ${formatDuration(activeJob.eta.remainingSec ?? 0)} remaining`
+                          : activeJob.progress.waitingForToken
+                            ? "Paused — waiting for Apps Script OAuth refresh…"
+                            : `ETA: ${formatDuration(activeJob.eta.remainingSec ?? 0)} remaining`}
                     </span>
                   </div>
                   <div className="flex items-center gap-3 font-mono text-xs tabular-nums text-muted-foreground">
@@ -552,18 +615,63 @@ export function StudioClient({
                   </span>
 
                   {activeJob.status === "typing" ? (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => handleCancelOrDelete(activeJob.id)}
-                      className="h-7 gap-1.5 text-xs text-destructive hover:text-destructive"
-                    >
-                      <Square className="size-3" />
-                      <span>Cancel Typing</span>
-                    </Button>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={typingActionBusy}
+                        onClick={() => void handlePauseTyping(activeJob.id)}
+                        className="h-7 gap-1.5 text-xs"
+                      >
+                        <Pause className="size-3" />
+                        <span>Pause Typing</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={typingActionBusy}
+                        onClick={() => void handleStopTyping(activeJob.id)}
+                        className="h-7 gap-1.5 text-xs text-destructive hover:text-destructive"
+                      >
+                        <Square className="size-3" />
+                        <span>Stop Typing</span>
+                      </Button>
+                    </div>
+                  ) : activeJob.status === "paused" ? (
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={typingActionBusy}
+                        onClick={() => void handleResumeTyping(activeJob.id)}
+                        className="h-7 gap-1.5 text-xs"
+                      >
+                        <Play className="size-3" />
+                        <span>Resume Typing</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={typingActionBusy}
+                        onClick={() => void handleStopTyping(activeJob.id)}
+                        className="h-7 gap-1.5 text-xs text-destructive hover:text-destructive"
+                      >
+                        <Square className="size-3" />
+                        <span>Stop Typing</span>
+                      </Button>
+                    </div>
                   ) : null}
                 </div>
+
+                {typingActionError ? (
+                  <Alert variant="destructive">
+                    <AlertCircle className="size-4" />
+                    <AlertDescription>{typingActionError}</AlertDescription>
+                  </Alert>
+                ) : null}
               </CardContent>
             </Card>
           ) : null}
@@ -617,59 +725,6 @@ export function StudioClient({
                         disabled={startingBg}
                         autoFocus
                       />
-                    </div>
-
-                    <div className="space-y-2">
-                      <Label>Typing Pace (Google Docs API · ≤ 50 writes/min)</Label>
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        {(
-                          [
-                            {
-                              id: "micro" as const,
-                              title: "Batched 1-Letter Ops (Recommended)",
-                              desc: "1 char per insert/delete inside :batchUpdate · natural human WPM",
-                            },
-                            {
-                              id: "per_letter" as const,
-                              title: "Live 1-Letter / Request",
-                              desc: "1 HTTP call per letter · slower ETA under 60 writes/min quota",
-                            },
-                          ] as const
-                        ).map((opt) => {
-                          const modeEta = activeJob.eventsV2
-                            ? estimateStreamDurationSec(
-                                activeJob.eventsV2,
-                                opt.id
-                              ).totalDurationSec
-                            : activeJob.eta.totalDurationSec;
-                          const selected = typingMode === opt.id;
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              disabled={startingBg}
-                              onClick={() => setTypingMode(opt.id)}
-                              className={`rounded-xl border p-3 text-left transition-colors ${
-                                selected
-                                  ? "border-primary bg-accent/50"
-                                  : "border-border bg-background hover:bg-muted/40"
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-xs font-semibold text-foreground">
-                                  {opt.title}
-                                </span>
-                                <span className="font-mono text-xs tabular-nums text-primary">
-                                  ~{formatDuration(modeEta)}
-                                </span>
-                              </div>
-                              <p className="mt-1 text-[11px] text-muted-foreground">
-                                {opt.desc}
-                              </p>
-                            </button>
-                          );
-                        })}
-                      </div>
                     </div>
 
                     {startError ? (
@@ -780,7 +835,7 @@ export function StudioClient({
                     <p className="mt-0.5 font-mono text-xs tabular-nums text-muted-foreground">
                       {job.eta.totalDurationSec > 0
                         ? `ETA ${formatDuration(
-                            job.status === "typing"
+                            job.status === "typing" || job.status === "paused"
                               ? (job.eta.remainingSec ??
                                   job.eta.totalDurationSec)
                               : job.eta.totalDurationSec

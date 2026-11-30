@@ -253,9 +253,30 @@ def train_rev_grpo(args: argparse.Namespace) -> None:
     # Fit 14-axis Quantile Scorer on real train trajectories (macro or full mode)
     if args.macro_reward:
         q_scorer = MacroQuantileScorer.fit_from_rows(train_table.to_pylist(), max_rows=800)
+        # Also compute real KLiCKe upper-central [q42, q78] bands on deletion richness axes so GRPO
+        # doesn't park lazily at the bottom quartile (q25 ~ 5.5 del_chars/100c vs human mean 16.4!)
+        from typr.hierarchy import decompose_v2 as _dec_v2
+        _rows_sub = train_table.to_pylist()[:: max(1, train_table.num_rows // 800)]
+        _mac_feats = [
+            extract_behavioral_features(_dec_v2(r["events_v2"]).macro_stream, r["final_text"], soft_anchor=True)
+            for r in _rows_sub
+        ]
     else:
-        train_feats = [json.loads(fj) for fj in train_table["features_json"].to_pylist()]
-        q_scorer = MacroQuantileScorer.fit_from_feature_dicts(train_feats)
+        _mac_feats = [json.loads(fj) for fj in train_table["features_json"].to_pylist()]
+        q_scorer = MacroQuantileScorer.fit_from_feature_dicts(_mac_feats)
+
+    del_center_bands: dict[str, tuple[float, float, float, bool]] = {}
+    for _ax, _use_log in (
+        ("del_chars_per_100c", True),
+        ("edits_per_100c", True),
+        ("typed_to_final_ratio", False),
+        ("del_len_mean", True),
+    ):
+        _raw = np.array([f[_ax] for f in _mac_feats], dtype=np.float64)
+        _arr = np.log1p(np.maximum(_raw, 0.0)) if _use_log else _raw
+        _qlo, _qhi = np.quantile(_arr, [0.42, 0.78])
+        _sc = float(max(0.5 * (_qhi - _qlo), 0.05))
+        del_center_bands[_ax] = (float(_qlo), float(_qhi), _sc, _use_log)
 
     opt = torch.optim.AdamW(policy.parameters(), lr=args.lr, weight_decay=1e-3)
     rng = np.random.default_rng(args.seed)
@@ -296,10 +317,22 @@ def train_rev_grpo(args: argparse.Namespace) -> None:
             dist = (lo - x) if x < lo else (x - hi)
             return float(np.exp(-((dist / scale) ** 2)))
 
+        def _custom_band(bands_dict: dict[str, tuple[float, float, float, bool]], axis: str) -> float:
+            lo, hi, scale, use_log = bands_dict[axis]
+            v = float(feats[axis])
+            x = float(np.log1p(max(0.0, v))) if use_log else v
+            if lo <= x <= hi:
+                return 1.0
+            dist = (lo - x) if x < lo else (x - hi)
+            return float(np.exp(-((dist / scale) ** 2)))
+
         smv_r = _axis_band("small_moves_per_1kc") if args.smv_weight > 0 else 0.0
         jmp_r = _axis_band("jumps_per_1kc") if args.jumps_weight > 0 else 0.0
         del_r = (
-            0.5 * (_axis_band("del_chars_per_100c") + _axis_band("typed_to_final_ratio"))
+            0.35 * _custom_band(del_center_bands, "del_chars_per_100c")
+            + 0.30 * _custom_band(del_center_bands, "edits_per_100c")
+            + 0.20 * _custom_band(del_center_bands, "typed_to_final_ratio")
+            + 0.15 * _custom_band(del_center_bands, "del_len_mean")
             if args.del_weight > 0
             else 0.0
         )
@@ -397,7 +430,7 @@ def train_rev_grpo(args: argparse.Namespace) -> None:
 
         if step % args.eval_every == 0 or step == args.steps:
             policy.eval()
-            vr, vd, vq, vmid, vj, vsmv, vp = [], [], [], [], [], [], []
+            vr, vd, vq, vmid, vj, vsmv, vp, vdc, ved = [], [], [], [], [], [], [], [], []
             for vi, ve in enumerate(val_essays):
                 vz = emp_z[(vi * 37) % len(emp_z) : (vi * 37) % len(emp_z) + 1]
                 macro_nw, _ = _rollout_with_records(policy, old_text_net, ve, vz, temperature=1.0)
@@ -409,12 +442,16 @@ def train_rev_grpo(args: argparse.Namespace) -> None:
                 vj.append(f["jumps_per_1kc"])
                 vsmv.append(f["small_moves_per_1kc"])
                 vp.append(f["pauses_per_100c"])
+                vdc.append(f["del_chars_per_100c"])
+                ved.append(f["edits_per_100c"])
             rec["val_reward"] = round(float(np.mean(vr)), 4)
             rec["val_disc"] = round(float(np.mean(vd)), 4)
             rec["val_qscore"] = round(float(np.mean(vq)), 4)
             rec["val_mid_doc"] = round(float(np.mean(vmid)), 3)
             rec["val_jumps1k"] = round(float(np.mean(vj)), 2)
             rec["val_smv1k"] = round(float(np.mean(vsmv)), 2)
+            rec["val_del_chars100"] = round(float(np.mean(vdc)), 2)
+            rec["val_edits100"] = round(float(np.mean(ved)), 2)
             rec["val_pauses100"] = round(float(np.mean(vp)), 2)
             if rec["val_reward"] > best_val_reward:
                 best_val_reward = rec["val_reward"]

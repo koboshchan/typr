@@ -48,12 +48,15 @@ export default function RootLayout({
                   href="/"
                   className="flex items-center gap-2 text-[15px] font-semibold tracking-tight text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md"
                 >
-                  <span
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/logo.svg"
+                    alt=""
                     aria-hidden="true"
-                    className="inline-flex size-6 items-center justify-center rounded-md bg-primary text-[12px] font-mono font-bold text-primary-foreground"
-                  >
-                    T
-                  </span>
+                    width={26}
+                    height={26}
+                    className="size-[26px] shrink-0"
+                  />
                   <span>Typr</span>
                 </Link>
                 <Suspense>

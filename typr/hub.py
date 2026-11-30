@@ -13,10 +13,11 @@ no base MiniCPM5-1B weights) from the `koboshchan/typr` monorepo:
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
-from huggingface_hub import snapshot_download
+from huggingface_hub import hf_hub_download, snapshot_download
 
 DEFAULT_HF_REPO = "koboshchan/typr"
 
@@ -27,27 +28,42 @@ def ensure_hf_checkpoints(
     local_dir: Path | str | None = None,
     token: str | None = None,
 ) -> dict[str, Path]:
-    """Ensure all 6 TyprNet v4 checkpoints are available locally, pulling from HF if needed."""
+    """Ensure all 6 TyprNet v4 checkpoints are available locally, pulling from HF if needed.
+
+    Explicitly resolves the root `config.json` via `hf_hub_download` (matching Hugging Face's
+    `models-download-stats` query-file convention) before syncing the remaining model files.
+    """
     resolved_repo = repo_id or os.getenv("TYPR_HF_REPO") or DEFAULT_HF_REPO
     resolved_token = token or os.getenv("HF_TOKEN") or None
 
-    kwargs: dict[str, object] = {
+    common_kwargs: dict[str, object] = {
         "repo_id": resolved_repo,
         "repo_type": "model",
     }
     if resolved_token:
-        kwargs["token"] = resolved_token
+        common_kwargs["token"] = resolved_token
     if local_dir is not None:
-        kwargs["local_dir"] = str(local_dir)
+        common_kwargs["local_dir"] = str(local_dir)
 
-    root = Path(snapshot_download(**kwargs))  # type: ignore[arg-type]
+    cfg: dict[str, object] = {}
+    try:
+        cfg_path = Path(
+            hf_hub_download(filename="config.json", **common_kwargs)  # type: ignore[arg-type]
+        )
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        cfg = {}
+
+    root = Path(snapshot_download(**common_kwargs))  # type: ignore[arg-type]
+    paths = cfg.get("checkpoints") if isinstance(cfg.get("checkpoints"), dict) else {}
     return {
         "root": root,
-        "persona_ckpt": root / "WriterPersonaVAE" / "persona_vae.pt",
-        "rev_ckpt": root / "RevPointerNet" / "rev_pointer.pt",
-        "old_text_ckpt": root / "OldTextLLM",
-        "typo_motor_ckpt": root / "TypoMotorNet" / "motor_net.pt",
-        "pause_ckpt": root / "PauseNet" / "pause_net.pt",
-        "discriminator_ckpt": root / "HumanDiscriminator" / "discriminator.pt",
-        "quantile_stats": root / "quantile_stats.json",
+        "config_path": root / "config.json",
+        "persona_ckpt": root / str(paths.get("persona_vae", "WriterPersonaVAE/persona_vae.pt")),
+        "rev_ckpt": root / str(paths.get("rev_pointer", "RevPointerNet/rev_pointer.pt")),
+        "old_text_ckpt": root / str(paths.get("old_text_llm", "OldTextLLM")),
+        "typo_motor_ckpt": root / str(paths.get("typo_motor", "TypoMotorNet/motor_net.pt")),
+        "pause_ckpt": root / str(paths.get("pause_net", "PauseNet/pause_net.pt")),
+        "discriminator_ckpt": root / str(paths.get("discriminator", "HumanDiscriminator/discriminator.pt")),
+        "quantile_stats": root / str(paths.get("quantile_stats", "quantile_stats.json")),
     }

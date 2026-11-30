@@ -7,7 +7,7 @@ import {
   GoogleDocsError,
   parseGoogleDocId,
 } from "@/lib/google-docs";
-import { getCollections, type TypingMode } from "@/lib/mongo";
+import { getCollections } from "@/lib/mongo";
 import { startBackgroundTyping } from "@/lib/typing-worker";
 
 export async function POST(
@@ -27,7 +27,6 @@ export async function POST(
   let body: {
     toDocUrl?: unknown;
     allowNonEmptyTarget?: unknown;
-    typingMode?: unknown;
   } = {};
   try {
     const raw = await req.text();
@@ -118,9 +117,7 @@ export async function POST(
     );
   }
 
-  const typingMode: TypingMode =
-    body.typingMode === "per_letter" ? "per_letter" : "micro";
-  const modeEta = estimateStreamDurationSec(job.eventsV2, typingMode);
+  const modeEta = estimateStreamDurationSec(job.eventsV2);
 
   await jobs.updateOne(
     { _id: jobId },
@@ -129,7 +126,10 @@ export async function POST(
         toDocUrl: effectiveToUrl,
         toDocId,
         toDocTitle: toDoc.title,
-        typingMode,
+        "progress.currentOpIndex": 0,
+        "progress.currentSubOffset": 0,
+        "progress.charsTyped": 0,
+        "progress.waitingForToken": false,
         "eta.totalDurationSec": modeEta.totalDurationSec,
         "eta.remainingSec": modeEta.totalDurationSec,
         updatedAt: new Date(),
@@ -146,7 +146,6 @@ export async function POST(
   return NextResponse.json({
     ok: true,
     status: "typing",
-    typingMode,
     toDocTitle: toDoc.title,
     eta: {
       totalDurationSec: modeEta.totalDurationSec,
