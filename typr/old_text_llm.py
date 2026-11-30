@@ -89,9 +89,9 @@ class OldTextLLM:
         del_mode: str = "DEL",
         is_mid_doc: bool = False,
         z: torch.Tensor | None = None,
-        temperature: float = 0.95,
-        top_p: float = 0.98,
-        max_chars: int = 48,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        max_chars: int = 72,
     ) -> str:
         prompt = format_old_text_prompt(
             left_ctx, new_span, right_ctx, del_mode=del_mode, is_mid_doc=is_mid_doc
@@ -100,12 +100,15 @@ class OldTextLLM:
         input_ids = enc["input_ids"].to(self.device)
         prompt_len = input_ids.size(1)
 
-        max_new_tokens = max(6, min(32, max_chars // 2 + 6))
+        # TypoMotorNet already handles 1-char local slips; for END_DELETE false starts
+        # encourage genuine word/phrase drafts (>=3 tokens) matching human del_len_p90 (~8-15 chars).
+        min_toks = 3 if (not is_mid_doc and not new_span) else 1
+        max_new_tokens = max(8, min(36, max_chars // 2 + 6))
         out = self.model.generate(
             input_ids=input_ids,
             attention_mask=torch.ones_like(input_ids),
             max_new_tokens=max_new_tokens,
-            min_new_tokens=1,
+            min_new_tokens=min_toks,
             do_sample=True,
             temperature=max(0.1, float(temperature)),
             top_p=float(top_p),

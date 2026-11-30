@@ -531,9 +531,11 @@ class MotorNet(nn.Module):
                 if enforce_exact and (cur_ptr < n_tgt or cur_err > 0):
                     logits[MOTOR_EOS] = float("-inf")
             else:
-                # Cool sampling during error recovery so typos backspace cleanly instead of cascading
-                eff_temp = min(temperature, 0.65) if (cur_err > 0 or recovery_cooldown > 0) else temperature
-                eff_top_p = min(top_p, 0.88) if (cur_err > 0 or recovery_cooldown > 0) else top_p
+                # Keep unbiased temperature for 1-2 char slips so natural lookahead transpositions
+                # (e.g. "ahp" -> <DEL_3> -> "hap") occur at the model's learned human rate;
+                # only cool if error grows >= 3 chars so slips never cascade.
+                eff_temp = min(temperature, 0.65) if (cur_err >= 3 or recovery_cooldown > 0) else temperature
+                eff_top_p = min(top_p, 0.88) if (cur_err >= 3 or recovery_cooldown > 0) else top_p
                 logits = log_probs / max(1e-4, eff_temp)
 
                 # Build allowed token mask for physically realistic human motor execution
@@ -555,15 +557,15 @@ class MotorNet(nn.Module):
                         allow_mask[w1s_id] = True
 
                 if cur_err > 0:
-                    # Error state: allow clean backspace of dangling error (+ optional 1-char overshoot for transpositions)
+                    # Error state: allow clean backspace of dangling error (+ optional 1-2 char lookahead before noticing)
                     d_exact = min(cur_err, len(buf), MICRO_MAX_DEL)
                     if d_exact >= 1:
                         allow_mask[del_ids[d_exact - 1]] = True
                     if d_exact > 1:
                         allow_mask[del_ids[0]] = True
-                    if cur_err == 1 and cur_ptr + 1 < n_tgt and len(buf) < n_tgt + 4:
-                        # Allow 1 extra lookahead char before noticing (e.g. "ah" -> <DEL_2> -> "ha")
-                        nxt_id = char_to_id(clean_text[cur_ptr + 1])
+                    if cur_err in (1, 2) and cur_ptr + cur_err < n_tgt and len(buf) < n_tgt + 4:
+                        # Allow typing 1-2 more target chars before noticing (e.g. "ahp" -> <DEL_3> -> "hap")
+                        nxt_id = char_to_id(clean_text[cur_ptr + cur_err])
                         if nxt_id != MOTOR_UNK:
                             allow_mask[nxt_id] = True
                 elif cur_ptr < n_tgt:
@@ -579,7 +581,47 @@ class MotorNet(nn.Module):
                     # Finished clean_text exactly
                     allow_mask[MOTOR_EOS] = True
 
-                logits = logits.masked_fill(~allow_mask, float("-inf"))
+                # Preserve the model's learned error probability mass (1 - p_tgt) when projecting
+                # onto physically plausible QWERTY/transposition slips so masking gibberish chars
+                # doesn't artificially collapse the human typo rate by 3x.
+                preserve_slip_mass = (
+                    cur_err == 0
+                    and cur_ptr < n_tgt
+                    and recovery_cooldown == 0
+                    and int(allow_mask.sum().item()) > 1
+                )
+                if preserve_slip_mass:
+                    raw_for_mass = logits.clone()
+                    raw_for_mass[MOTOR_PAD] = float("-inf")
+                    raw_for_mass[MOTOR_BOS] = float("-inf")
+                    raw_for_mass[MOTOR_EOS] = float("-inf")
+                    if not allow_waits:
+                        raw_for_mass[w500_id] = float("-inf")
+                        raw_for_mass[w1s_id] = float("-inf")
+                    for d_id in del_ids:
+                        raw_for_mass[d_id] = float("-inf")
+                    p_unmasked = F.softmax(raw_for_mass, dim=-1)
+                    tgt_id_m = char_to_id(clean_text[cur_ptr])
+                    p_tgt = float(p_unmasked[tgt_id_m].item())
+                    # Cap total slip mass at realistic human ceiling (12%) while preserving learned rate
+                    p_slip_mass = min(0.12, max(0.0, 1.0 - p_tgt))
+                    slip_mask = allow_mask.clone()
+                    slip_mask[tgt_id_m] = False
+                    if not allow_waits:
+                        slip_mask[w500_id] = False
+                        slip_mask[w1s_id] = False
+                    slip_weights = p_unmasked.masked_fill(~slip_mask, 0.0)
+                    slip_sum = float(slip_weights.sum().item())
+                    if slip_sum > 1e-12 and p_slip_mass > 1e-6:
+                        proj_probs = torch.zeros_like(p_unmasked)
+                        proj_probs[tgt_id_m] = 1.0 - p_slip_mass
+                        proj_probs = proj_probs + slip_weights * (p_slip_mass / slip_sum)
+                        logits = torch.log(proj_probs.clamp(min=1e-12))
+                        logits = logits.masked_fill(~allow_mask, float("-inf"))
+                    else:
+                        logits = logits.masked_fill(~allow_mask, float("-inf"))
+                else:
+                    logits = logits.masked_fill(~allow_mask, float("-inf"))
             # Safety fallback if all allowed tokens had -inf log_prob
             if not torch.isfinite(logits).any():
                 if cur_err > 0 and len(buf) > 0:

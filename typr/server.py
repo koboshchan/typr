@@ -305,7 +305,7 @@ class ModelManager:
                             if bundle.quantile_scorer is not None
                             else disc_score
                         )
-                        rank = 0.5 * disc_score + 0.5 * q_score
+                        rank = 0.35 * disc_score + 0.65 * q_score
                         cand["rank_score"] = round(rank, 4)
                         if best_out is None or rank > best_rank:
                             best_out = cand
@@ -371,7 +371,7 @@ class GenerateRequest(BaseModel):
     best_of: int = Field(default=4, ge=1, le=8)
     seed: int | None = None
     rev_temp: float = Field(default=1.0, ge=0.2, le=2.0)
-    old_text_temp: float = Field(default=0.95, ge=0.2, le=2.0)
+    old_text_temp: float = Field(default=1.0, ge=0.2, le=2.0)
     motor_temp: float = Field(default=1.0, ge=0.2, le=2.0)
     pause_temp: float = Field(default=1.0, ge=0.2, le=2.0)
     use_typo_motor: bool = True

@@ -596,7 +596,9 @@ def generate_reverse_plan(
     jumps_done = 0
     rev_steps: list[RevStep] = []
 
-    step_budget = min(max_steps, max(40, int(orig_len / 12) + 40))
+    # Scale step budget proportionally with document length so long essays (1k-3k words)
+    # preserve the same macro edit density instead of hitting force_shrink halfway through.
+    step_budget = min(1600, max(max_steps, int(orig_len / 10) + 60))
 
     for step_idx in range(step_budget):
         if len(doc) == 0:
@@ -626,9 +628,9 @@ def generate_reverse_plan(
 
         # Populate realistic abandoned draft text if this step is END_DELETE or MID_EDIT
         if step.action in ("END_DELETE", "MID_EDIT"):
-            left_ctx = doc[max(0, step.start - 96) : step.start]
+            left_ctx = doc[max(0, step.start - 240) : step.start]
             new_span = doc[step.start : step.end]
-            right_ctx = doc[step.end : min(len(doc), step.end + 48)]
+            right_ctx = doc[step.end : min(len(doc), step.end + 96)]
             step.old_text = old_text_net.generate_old_text(
                 left_ctx,
                 new_span,

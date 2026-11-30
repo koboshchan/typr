@@ -35,7 +35,6 @@ RUN uv venv /app/.venv && \
       "uvicorn>=0.32.0"
 
 COPY typr ./typr
-RUN uv pip install --python /app/.venv/bin/python --no-deps .
 
 # ---------------------------------------------------------------------------
 # Minimal runtime stage (no uv, compilers, or pip caches)
@@ -45,6 +44,7 @@ FROM python:3.12-slim AS runner
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH" \
+    PYTHONPATH="/app" \
     HF_HOME="/cache/huggingface" \
     TYPR_DEVICE="auto" \
     IDLE_TIMEOUT_SEC="300" \
