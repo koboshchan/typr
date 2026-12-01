@@ -1133,3 +1133,131 @@ test("Brand-new table inserted BEFORE an existing template table preserves exact
     ]
   );
 });
+
+// ---------------------------------------------------------------------------
+// Test 9: Regression for MongoDB BSON null slotBaseIndex + 2-table rubric w/ multi-para cell
+// ---------------------------------------------------------------------------
+
+test("Regression: BSON null slotBaseIndex + 2-table rubric with multi-paragraph cell keeps all insertText indices inside valid paragraphs", async () => {
+  const templateBlocks: SimBlock[] = [
+    { kind: "p", text: "RUBRIC ROW 3:" },
+    { kind: "p", text: "" },
+    {
+      kind: "t",
+      rows: [
+        [
+          { paras: [{ kind: "p", text: "Performance technique" }] },
+          { paras: [{ kind: "p", text: "student(s) involved" }] },
+          { paras: [{ kind: "p", text: "Time stamp" }] },
+        ],
+        [
+          { paras: [{ kind: "p", text: "1. Eye contact" }] },
+          { paras: [{ kind: "p", text: "" }] },
+          { paras: [{ kind: "p", text: "" }] },
+        ],
+      ],
+    },
+    { kind: "p", text: "" },
+    { kind: "p", text: "RUBRIC ROW 4:" },
+    {
+      kind: "t",
+      rows: [
+        [
+          { paras: [{ kind: "p", text: "Visual media principle" }] },
+          { paras: [{ kind: "p", text: "Why was it effective?" }] },
+          { paras: [{ kind: "p", text: "Time stamp" }] },
+        ],
+        [
+          { paras: [{ kind: "p", text: "2. Simple does not equal dumb" }] },
+          { paras: [{ kind: "p", text: "" }] },
+          { paras: [{ kind: "p", text: "" }] },
+        ],
+      ],
+    },
+  ];
+
+  const fromBlocks: SimBlock[] = [
+    { kind: "p", text: "RUBRIC ROW 3:" },
+    { kind: "p", text: "" },
+    {
+      kind: "t",
+      rows: [
+        [
+          { paras: [{ kind: "p", text: "Performance technique" }] },
+          { paras: [{ kind: "p", text: "student(s) involved" }] },
+          { paras: [{ kind: "p", text: "Time stamp" }] },
+        ],
+        [
+          { paras: [{ kind: "p", text: "1. Eye contact" }] },
+          { paras: [{ kind: "p", text: "Jason, Michelle, Huxley" }] },
+          { paras: [{ kind: "p", text: "6:54-7:11" }] },
+        ],
+      ],
+    },
+    { kind: "p", text: "" },
+    { kind: "p", text: "RUBRIC ROW 4:" },
+    {
+      kind: "t",
+      rows: [
+        [
+          { paras: [{ kind: "p", text: "Visual media principle" }] },
+          { paras: [{ kind: "p", text: "Why was it effective?" }] },
+          { paras: [{ kind: "p", text: "Time stamp" }] },
+        ],
+        [
+          { paras: [{ kind: "p", text: "2. Simple does not equal dumb" }] },
+          {
+            paras: [
+              { kind: "p", text: "First paragraph explanation." },
+              { kind: "p", text: "Second paragraph with details." },
+            ],
+          },
+          { paras: [{ kind: "p", text: "7:11 (Slide 10)" }] },
+        ],
+      ],
+    },
+  ];
+
+  const parsedTmpl = parseGoogleDoc(buildMockGoogleDoc("t9", "T9", templateBlocks));
+  const parsedFrom = parseGoogleDoc(buildMockGoogleDoc("f9", "F9", fromBlocks));
+  const plan = computeDocFillPlan(parsedTmpl, parsedFrom);
+  for (const s of plan.steps) {
+    if (s.kind === "text_slot") {
+      s.eventsV2 = makeRealisticV2(s.text);
+    }
+  }
+
+  const engine = new MockGoogleDocsEngine(templateBlocks);
+  // Explicitly pass MongoDB-style `slotBaseIndex: null`!
+  const res = await executeDocFillPlan(
+    plan,
+    {
+      currentStepIndex: 0,
+      slotOpIndex: 0,
+      slotBaseIndex: null as unknown as number,
+      cumulativeDelta: 0,
+    },
+    {
+      isCancelled: () => false,
+      sleep: async () => {},
+      sendBatch: async (reqs) => {
+        for (const r of reqs) {
+          if ("insertText" in r) {
+            assert.ok(
+              r.insertText.location.index >= 1,
+              `insertText index must be >= 1, got ${r.insertText.location.index}`
+            );
+          }
+        }
+        engine.applyBatch(reqs);
+        return true;
+      },
+      fetchRawDoc: async () => engine.toResponse(),
+      onProgress: async () => {},
+    }
+  );
+
+  assert.equal(res.completed, true);
+  const finalParsed = parseGoogleDoc(engine.toResponse());
+  assert.deepEqual(finalParsed.snapshot.blocks, parsedFrom.snapshot.blocks);
+});

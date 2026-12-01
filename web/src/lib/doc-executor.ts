@@ -110,6 +110,12 @@ export async function executeDocFillPlan(
 ): Promise<{ completed: boolean; state: PlanProgressState }> {
   const startStepIdx = Math.max(0, initial.currentStepIndex ?? 0);
   const startSlotOpIdx = Math.max(0, initial.slotOpIndex ?? 0);
+  const initialSlotBase =
+    typeof initial.slotBaseIndex === "number" &&
+    Number.isFinite(initial.slotBaseIndex) &&
+    initial.slotBaseIndex >= 1
+      ? initial.slotBaseIndex
+      : undefined;
   let cumulativeDelta = initial.cumulativeDelta ?? 0;
   let globalOpIndex = initial.globalOpIndex ?? 0;
   let charsTyped = initial.charsTyped ?? 0;
@@ -298,11 +304,11 @@ export async function executeDocFillPlan(
     // -----------------------------------------------------------------------
     const resumingThisSlot =
       si === startStepIdx &&
-      (startSlotOpIdx > 0 || initial.slotBaseIndex !== undefined);
+      (startSlotOpIdx > 0 || initialSlotBase !== undefined);
     let slotStartIndex: number;
 
-    if (resumingThisSlot && initial.slotBaseIndex !== undefined) {
-      slotStartIndex = initial.slotBaseIndex;
+    if (resumingThisSlot && initialSlotBase !== undefined) {
+      slotStartIndex = initialSlotBase;
     } else if (step.anchorType === "table_cell") {
       const live = await refreshLiveDoc();
       const tbl = live.parsed.tables[step.tableIndex ?? 0];
@@ -314,6 +320,9 @@ export async function executeDocFillPlan(
       slotStartIndex = tbl ? tbl.endIndex : getBodyEndIndex(live.raw) - 1;
     } else {
       slotStartIndex = step.baseUtf16Index + cumulativeDelta;
+    }
+    if (!Number.isFinite(slotStartIndex) || slotStartIndex < 1) {
+      slotStartIndex = 1;
     }
 
     const ops: V2Op[] = step.eventsV2

@@ -235,7 +235,12 @@ async function runTypingJob(
     const initProgress: Partial<PlanProgressState> = {
       currentStepIndex: job.progress?.currentStepIndex ?? 0,
       slotOpIndex: job.progress?.slotOpIndex ?? 0,
-      slotBaseIndex: job.progress?.slotBaseIndex,
+      slotBaseIndex:
+        typeof job.progress?.slotBaseIndex === "number" &&
+        Number.isFinite(job.progress.slotBaseIndex) &&
+        job.progress.slotBaseIndex >= 1
+          ? job.progress.slotBaseIndex
+          : undefined,
       cumulativeDelta: job.progress?.cumulativeDelta ?? 0,
       globalOpIndex: job.progress?.currentOpIndex ?? 0,
       charsTyped: job.progress?.charsTyped ?? 0,
@@ -288,47 +293,57 @@ async function runTypingJob(
           if (!force && now - lastDbSyncMs < 1500) return;
           lastDbSyncMs = now;
           const remMs = estimateRemainingMs(st.globalOpIndex);
-          await jobs.updateOne(
-            { _id: jobId },
-            {
-              $set: {
-                "progress.currentOpIndex": st.globalOpIndex,
-                "progress.currentStepIndex": st.currentStepIndex,
-                "progress.slotOpIndex": st.slotOpIndex,
-                "progress.slotBaseIndex": st.slotBaseIndex,
-                "progress.cumulativeDelta": st.cumulativeDelta,
-                "progress.charsTyped": st.charsTyped,
-                "progress.lastSyncedAt": new Date(),
-                "eta.remainingSec": Math.max(0, Math.round(remMs / 1000)),
-                "eta.estimatedFinishAt": new Date(now + remMs),
-                updatedAt: new Date(),
-              },
-            }
-          );
+          const setFields: Record<string, unknown> = {
+            "progress.currentOpIndex": st.globalOpIndex,
+            "progress.currentStepIndex": st.currentStepIndex,
+            "progress.slotOpIndex": st.slotOpIndex,
+            "progress.cumulativeDelta": st.cumulativeDelta,
+            "progress.charsTyped": st.charsTyped,
+            "progress.lastSyncedAt": new Date(),
+            "eta.remainingSec": Math.max(0, Math.round(remMs / 1000)),
+            "eta.estimatedFinishAt": new Date(now + remMs),
+            updatedAt: new Date(),
+          };
+          const updateDoc: Record<string, unknown> = { $set: setFields };
+          if (
+            typeof st.slotBaseIndex === "number" &&
+            Number.isFinite(st.slotBaseIndex) &&
+            st.slotBaseIndex >= 1
+          ) {
+            setFields["progress.slotBaseIndex"] = st.slotBaseIndex;
+          } else {
+            updateDoc.$unset = { "progress.slotBaseIndex": "" };
+          }
+          await jobs.updateOne({ _id: jobId }, updateDoc);
         },
       });
 
       if (!result.completed || handle.cancelled) {
         if (handle.stopReason === "paused") {
           const remMs = estimateRemainingMs(result.state.globalOpIndex);
-          await jobs.updateOne(
-            { _id: jobId },
-            {
-              $set: {
-                status: "paused",
-                "progress.currentOpIndex": result.state.globalOpIndex,
-                "progress.currentStepIndex": result.state.currentStepIndex,
-                "progress.slotOpIndex": result.state.slotOpIndex,
-                "progress.slotBaseIndex": result.state.slotBaseIndex,
-                "progress.cumulativeDelta": result.state.cumulativeDelta,
-                "progress.charsTyped": result.state.charsTyped,
-                "progress.lastSyncedAt": new Date(),
-                "progress.waitingForToken": false,
-                "eta.remainingSec": Math.max(0, Math.round(remMs / 1000)),
-                updatedAt: new Date(),
-              },
-            }
-          );
+          const pausedSet: Record<string, unknown> = {
+            status: "paused",
+            "progress.currentOpIndex": result.state.globalOpIndex,
+            "progress.currentStepIndex": result.state.currentStepIndex,
+            "progress.slotOpIndex": result.state.slotOpIndex,
+            "progress.cumulativeDelta": result.state.cumulativeDelta,
+            "progress.charsTyped": result.state.charsTyped,
+            "progress.lastSyncedAt": new Date(),
+            "progress.waitingForToken": false,
+            "eta.remainingSec": Math.max(0, Math.round(remMs / 1000)),
+            updatedAt: new Date(),
+          };
+          const pausedUpdate: Record<string, unknown> = { $set: pausedSet };
+          if (
+            typeof result.state.slotBaseIndex === "number" &&
+            Number.isFinite(result.state.slotBaseIndex) &&
+            result.state.slotBaseIndex >= 1
+          ) {
+            pausedSet["progress.slotBaseIndex"] = result.state.slotBaseIndex;
+          } else {
+            pausedUpdate.$unset = { "progress.slotBaseIndex": "" };
+          }
+          await jobs.updateOne({ _id: jobId }, pausedUpdate);
         } else {
           await jobs.updateOne(
             { _id: jobId },
@@ -339,12 +354,14 @@ async function runTypingJob(
                 "progress.currentSubOffset": 0,
                 "progress.currentStepIndex": 0,
                 "progress.slotOpIndex": 0,
-                "progress.slotBaseIndex": undefined,
                 "progress.cumulativeDelta": 0,
                 "progress.charsTyped": 0,
                 "progress.waitingForToken": false,
                 "eta.remainingSec": 0,
                 updatedAt: new Date(),
+              },
+              $unset: {
+                "progress.slotBaseIndex": "",
               },
             }
           );

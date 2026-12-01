@@ -146,13 +146,15 @@ export async function POST(
         "progress.currentSubOffset": 0,
         "progress.currentStepIndex": 0,
         "progress.slotOpIndex": 0,
-        "progress.slotBaseIndex": undefined,
         "progress.cumulativeDelta": 0,
         "progress.charsTyped": 0,
         "progress.waitingForToken": false,
         "eta.totalDurationSec": modeEta.totalDurationSec,
         "eta.remainingSec": modeEta.totalDurationSec,
         updatedAt: new Date(),
+      },
+      $unset: {
+        "progress.slotBaseIndex": "",
       },
     }
   );
